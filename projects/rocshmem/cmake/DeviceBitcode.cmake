@@ -123,6 +123,18 @@ if(MPI_CXX_FOUND)
   endforeach()
 endif()
 
+# Add libfabric include directory when USE_RO_OFI is ON — ofi_transport.hpp
+# includes <rdma/fabric.h> which is in the libfabric include path.
+if(USE_RO_OFI)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(BITCODE_LIBFABRIC QUIET libfabric)
+    foreach(ofi_include_dir ${BITCODE_LIBFABRIC_INCLUDE_DIRS})
+      list(APPEND BITCODE_COMPILE_FLAGS_BASE -I${ofi_include_dir})
+    endforeach()
+  endif()
+endif()
+
 # Core device sources (backend_bc.cpp is host-only; backend_bc_device.cpp provides
 # the device-side create_ctx/destroy_ctx dispatchers)
 set(BITCODE_SOURCES
@@ -151,6 +163,13 @@ if(USE_RO)
   list(APPEND BITCODE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/reverse_offload/backend_ro.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/reverse_offload/context_ro_device.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/reverse_offload/queue.cpp
+  )
+endif()
+
+if(USE_RO_OFI)
+  list(APPEND BITCODE_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/reverse_offload_ofi/context_ro_ofi_device.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/reverse_offload/queue.cpp
   )
 endif()
