@@ -78,6 +78,20 @@ endif()
 set(BITCODE_GPU_ARCHS_FULL "${_BITCODE_FULL_LIST}" CACHE STRING
   "Full GPU arch strings with feature suffixes for device bitcode (e.g. gfx950:sramecc+:xnack-)")
 
+# Sets <out_var> to a clang command that writes a make-style header dependency
+# file (<depfile>) for the HIP <source>, to be run before the real compile.
+# clang ignores -MD/-MF for --cuda-device-only compiles, so the scan runs the
+# host-side preprocessor instead. -MM lists project headers only (no system
+# headers); the scan uses the same -I paths and, via rocshmem_config.h, the
+# same build options as the device compile.
+function(rocshmem_bitcode_depscan_command out_var gpu_arch source target depfile)
+  set(${out_var}
+      ${LLVM_CLANG} -x hip --cuda-host-only --offload-arch=${gpu_arch}
+      -std=c++17 ${BITCODE_INCLUDE_FLAGS} -MM -MT ${target} -MF ${depfile}
+      ${source}
+      PARENT_SCOPE)
+endfunction()
+
 # -fvisibility=default ensures extern "C" device API symbols remain
 # externally visible after llvm-link and clang backend compilation.
 # -fgpu-rdc mirrors the flag used to build librocshmem.a in src/CMakeLists.txt.
@@ -215,11 +229,14 @@ foreach(gpu_arch ${BITCODE_GPU_ARCHS})
     set(bc_file ${CMAKE_CURRENT_BINARY_DIR}/bitcode/${gpu_arch}/${src_name}.bc)
     list(APPEND BITCODE_OBJECTS_${gpu_arch} ${bc_file})
 
+    rocshmem_bitcode_depscan_command(_depscan ${gpu_arch} ${src_file} ${bc_file} ${bc_file}.d)
     add_custom_command(
       OUTPUT ${bc_file}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/bitcode/${gpu_arch}
+      COMMAND ${_depscan}
       COMMAND ${LLVM_CLANG} ${_COMPILE_FLAGS} -c ${src_file} -o ${bc_file}
       DEPENDS ${src_file}
+      DEPFILE ${bc_file}.d
       COMMENT "Compiling ${src_name} to bitcode for ${gpu_arch}"
       VERBATIM
     )
