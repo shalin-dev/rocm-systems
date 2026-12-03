@@ -633,6 +633,11 @@ public:
     std::lock_guard<std::recursive_mutex> lock(wave_state_mutex_);
     if (stop.claimed_by_same_dispatch()) {
       stop.wave->end_debug_stop_publication();
+      // The debugger owns this memory violation now, and the VM fault with it;
+      // a later stop of the wave must not hand that fault to the runtime.
+      if (stop.kind == PendingDebugStop::Kind::MemoryViolation) {
+        stop.wave->set_memory_violation_claimed(false);
+      }
     }
   }
 
