@@ -15384,7 +15384,7 @@ class CodeGenerator:
                                         '    dpp_old_vcc_ = wf.vcc();\n'
                                     )
                                 if _supports_dpp_encoding:
-                                    if _modern_dpp_sources:
+                                    if _modern_dpp_compare:
                                         _dpp_preamble += (
                                             '  uint64_t dpp_old_exec_ = wf.exec();\n'
                                             '  uint64_t dpp_row_bank_mask_ = ~0ULL;\n'
@@ -15396,7 +15396,7 @@ class CodeGenerator:
                                     else:
                                         _dpp_old_exec_line = (
                                             '  uint64_t dpp_old_exec_ = wf.exec();\n'
-                                            if _is_cmpx_vopc
+                                            if _is_cmpx_vopc or _modern_dpp_sources
                                             else ''
                                         )
                                         _dpp_preamble += (

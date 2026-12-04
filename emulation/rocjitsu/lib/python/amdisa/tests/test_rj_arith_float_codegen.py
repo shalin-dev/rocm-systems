@@ -4311,9 +4311,16 @@ def test_older_legacy_multiply_bindings(arch):
         body = gen_float_binary32(
             context(arch, name, ['dst'], ['a', 'b'], is_vop3=vop3)
         )
-        assert 'execute_legacy_multiply32' in body
+        rdna12 = arch in ('rdna1', 'rdna2')
+        helper = (
+            ('execute_float_binary32' if vop3 else 'execute_sdwa_binary32')
+            if rdna12
+            else 'execute_legacy_multiply32'
+        )
+        assert helper in body
+        api = 'mul_dx9_zero_f32' if rdna12 else 'mul_legacy_f32'
         for wave in (32, 64):
-            assert f'rj_arith_v_mul_legacy_f32_w{wave},' in body
+            assert f'rj_arith_v_{api}_w{wave},' in body
 
 
 def test_gfx1150_generated_migrated_arithmetic_uses_unsuffixed_rdna3():
