@@ -49,14 +49,21 @@ The FP-status numerators are RDNA3 `DIV_FIXUP_F32/F64`; RDNA4 adds
 `PK_FMA_F16`, and `PK_FMAC_F16`. `DIV_SCALE_F32/F64` and `FMA_DX9_ZERO_F32`
 have no FP-status output and are excluded from these denominators.
 
-FP64 ADD/MUL/FMA, TRUNC/CEIL/RNDNE/FLOOR, FRACT, FREXP_MANT and FREXP_EXP, the FP16/FP32 FRACT
-forms, the FP16/FP32/FP64 and normalized/packed/byte conversions, PACK_B32_F16 and VINTERP accept
-`bit_exact_strict` on RDNA3 and RDNA4 since the gfx1100 and gfx1201 captures match their single
-numeric model (and non-DPP `_gfx950` `CVT_PK_RTZ_F16_F32` additionally accepts
-`bit_exact_strict_with_fp_status`, leaving `TRAPSTS` unchanged, while `_gfx942` packed RTZ still
-rejects `bit_exact_strict_with_fp_status`). The gfx1250 (`_gfx1250`) and older/RDNA (`_gfx10`)
-entry points of the shared conversion, PACK and FP64 kernels stay loose-only until their captures
-are reviewed per instruction.
+FP64 ADD/MUL/FMA, TRUNC/CEIL/RNDNE/FLOOR, FRACT, FREXP_MANT and FREXP_EXP, the FP16/FP32
+FRACT forms, the FP16/FP32/FP64 and normalized/packed/byte conversions, PACK_B32_F16 and
+VINTERP accept `bit_exact_strict` on RDNA3 and RDNA4 since the gfx1100 and gfx1201 captures match their
+single numeric model. The CDNA3 (`_gfx942`) and CDNA4
+(`_gfx950`) FP64 ADD/MUL/FMA/FMAC and TRUNC/CEIL/RNDNE/FLOOR/FRACT/FREXP_MANT (plus CDNA4
+`FREXP_EXP_I32_F64`), conversion
+(excluding SDWA F16 prescaling), PACK_B32_F16 and unmodified CVT_PKACCUM_U8_F32 entry points
+likewise accept mode 2 against MI300X and MI350X captures.
+RDNA1/2 gfx10 conversion and PACK APIs accept mode 2 using the retained capture-derived
+model, including the covered FP16 and packed-RTZ SDWA conversions. The required
+PR #17411 prerequisite isolates CDNA1/2 behind gfx9 policy APIs, preserving
+their previous arithmetic and strict refusals. RDNA3.5 still shares gfx10 here
+until PR #17413 moves its conversions to the unsuffixed APIs. This is not a
+new hardware qualification of RDNA3.5. The gfx1250 conversion APIs
+and gfx10 FP64 FMA qualification remain separate changes.
 
 RDNA3.5 (gfx1150/gfx1151) arithmetic, rounding, transcendentals, division helpers, packed FP16
 binary operations, DX9 multiply/FMA, MULLIT, and VOPD dual FP32 slots share RDNA3's unsuffixed
@@ -634,3 +641,10 @@ confirm the `2^28 + 2^-28 - 2^28 -> 2^-28` residual. The decoded RDNA2 DOT2C
 adapter narrows inline FP32 SRC0 constants into the low FP16 half (zero high
 half); inline integers, literals, and SGPR packed words retain their bit pattern.
 These are gfx1030 observations, not a shared architecture-wide DOT2 policy.
+
+The conversion review repair uses Probe 1A/1B/6D (2026-12-03,
+`rdna-full-silicon-audit-1203/out1_gfx1010.txt` and `out1_gfx1030.txt`):
+RDNA1/2 SDWA F16 narrowing precedes OMOD, including FP16_OVFL saturation;
+PKRTZ ignores OMOD/CLAMP. Both Wave32/Wave64 APIs are tested against literal
+narrowing results and preserve mode-2 status. CDNA1/2 callers are isolated
+through `_gfx9` before this change; their inherited prescaling remains intact.
