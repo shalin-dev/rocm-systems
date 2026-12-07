@@ -188,9 +188,9 @@ Panel Config:
           unit: (Count + $normUnit)
         # Instructions - VMEM Load (SQ_INSTS_TEX_LOAD_sum): REMOVED for gfx1250.
         # On gfx1250, the MIMG (image_load) and MTBUF-format (buffer_load_format_*)
-        # instruction classes do not exist — the assembler rejects them.
+        # instruction classes do not exist. The assembler rejects them.
         # SQ_INSTS_TEX_LOAD_sum will always be 0 on gfx1250.
-        # Instructions - VMEM Store (SQ_INSTS_TEX_STORE_sum): Same reason — removed.
+        # Instructions - VMEM Store (SQ_INSTS_TEX_STORE_sum): Same reason, removed.
         Instructions - Flat Load:
           avg: SUM(SQ_INSTS_FLAT_LOAD_sum) / SUM($denom)
           min: MIN(SQ_INSTS_FLAT_LOAD_sum / $denom)

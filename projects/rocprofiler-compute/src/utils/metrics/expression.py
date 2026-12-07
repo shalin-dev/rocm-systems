@@ -19,7 +19,7 @@ class InvalidExpressionError(ValueError):
     """Raised when a metric formula contains disallowed AST constructs."""
 
 
-# ast.Attribute is deliberately omitted — it enables dunder-chain escapes.
+# ast.Attribute is deliberately omitted: it enables dunder-chain escapes.
 ALLOWED_AST_NODES: frozenset[type] = frozenset({
     ast.Module,
     ast.Expr,

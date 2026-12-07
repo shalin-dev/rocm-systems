@@ -121,7 +121,7 @@ Panel Config:
           max: 100 * MAX(TX_VMW_MEM_REQ_FIFO_STALL_sum / TX_VMW_VMW_BUSY_sum)
           unit: Percent
         # Return Queue Pending Stall Rate: TX_VMW_GL1_PENDING_STALL and TX_VMW_VMW_BUSY
-        # are in different profiling passes (TX block is at full capacity — 8 counters/pass,
+        # are in different profiling passes (TX block is at full capacity, 8 counters/pass,
         # leaving no room to co-locate them via the grouping policy). For memory-bound
         # workloads with low GL0 utilization (e.g. vcopy), cross-pass collection can
         # inflate this ratio above 100%. The value reflects real GL1 back-pressure but
