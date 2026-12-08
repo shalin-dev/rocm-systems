@@ -328,6 +328,38 @@ class TestOpenMPLU(RocprofsysTest):
 # ============================================================================
 
 
+
+
+# ============================================================================
+# Test Class: OpenMP Init-Deadlock
+# ============================================================================
+
+
+@pytest.mark.class_name("openmp-init-deadlock")
+class TestOpenMPInitDeadlock(RocprofsysTest):
+    """ regression test: DT_INIT constructor calls OpenMP before main().
+
+    Without the fix, the LD_PRELOAD shim's ompt_start_tool() ->
+    sdk_tool_configure() -> rocprofsys_init_tooling_hidden() ->
+    timemory settings -> omp_get_max_threads() path re-acquired the OpenMP
+    init lock already held on this thread, causing a self-deadlock.
+    """
+
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize("mode", ["baseline", "sys_run"])
+    def test(self, mode, ompt_base_env):
+        result = self.run_test(
+            mode,
+            "openmp-init-deadlock",
+            env=ompt_base_env,
+        )
+        self.assert_regex(
+            result,
+            mode,
+            baseline_pass_regex=["omp_get_num_places", "omp_get_num_threads"],
+            sys_run_pass_regex=["omp_get_num_places", "omp_get_num_threads"],
+        )
+
 @pytest.mark.build_only
 @pytest.mark.rocm
 @pytest.mark.gpu

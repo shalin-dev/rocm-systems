@@ -1282,6 +1282,11 @@ tool_attach_init([[maybe_unused]] rocprofiler_client_detach_t detach_func,
 namespace
 {
 std::atomic<bool> sdk_configured{ false };
+// Set by ompt_start_tool() (defined below) to prevent
+// sdk_tool_configure() from calling rocprofsys_init_tooling_hidden() while
+// the OpenMP init lock is held.  Setting state=Active at that point would
+// also prevent rocprof-sys-run from later applying mode=sampling.
+thread_local bool g_in_ompt_start_tool = false;
 
 /**
  * Initialize rocprofiler-sdk tool configuration.
@@ -1305,11 +1310,19 @@ sdk_tool_configure(std::uint32_t version, const char* runtime_version,
         return true;
     }
 
-    // Ensure tooling is initialized and state is Active
-    if(!rocprofsys::config::settings_are_configured() ||
-       rocprofsys::state::process::get() < rocprofsys::state::process::Active)
+    // Skip tooling init when called from within ompt_start_tool().
+    // At that point the OpenMP runtime holds its init lock; calling
+    // rocprofsys_init_tooling_hidden() would set state=Active (breaking
+    // rocprof-sys-run mode=sampling) and trigger omp_get_max_threads() via
+    // timemory settings init (deadlock on the init lock).
+    if(!g_in_ompt_start_tool)
     {
-        rocprofsys_init_tooling_hidden();
+        // Ensure tooling is initialized and state is Active
+        if(!rocprofsys::config::settings_are_configured() ||
+           rocprofsys::state::process::get() < rocprofsys::state::process::Active)
+        {
+            rocprofsys_init_tooling_hidden();
+        }
     }
 
     // set the client name
@@ -1413,8 +1426,11 @@ extern "C"
     ompt_start_tool_result_t* ompt_start_tool(unsigned int omp_version,
                                               const char*  runtime_version)
     {
+        g_in_ompt_start_tool = true;
         rocprofiler_force_configure(&::rocprofiler_configure);
-        return rocprofiler_ompt_start_tool(omp_version, runtime_version);
+        auto* _result = rocprofiler_ompt_start_tool(omp_version, runtime_version);
+        g_in_ompt_start_tool = false;
+        return _result;
     }
 #endif  // ROCPROFSYS_SDK_HAS_OMPT_START_TOOL
 }

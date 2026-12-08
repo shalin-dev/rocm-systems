@@ -37,6 +37,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <thread>
 #include <rocprofiler-sdk/version.h>
 #if __has_include(<rocprofiler-sdk/experimental/registration.h>)
 #    include <rocprofiler-sdk/experimental/registration.h>
@@ -495,8 +497,8 @@ private:
 };
 
 // Thread-local flag: set to true inside get_indirect() just before its
-// static-init guard for _instance locks, so rocprofsys_preload() can detect
-// and skip a re-entrant call on the same thread (AIPROFSYST-894).
+// static-init guard for s_instance locks, so rocprofsys_preload() can detect
+// and skip a re-entrant call on the same thread.
 thread_local bool g_get_indirect_in_progress = false;
 
 inline indirect&
@@ -615,6 +617,20 @@ bool _rocprofsys_dl_fini = (std::atexit([]() {
 using rocprofsys::dl::get_indirect;
 namespace dl = rocprofsys::dl;
 
+namespace
+{
+// Guards for the ompt_start_tool() shim and the omp_get_max_threads() interposer.
+//
+// g_ompt_safe: false until get_indirect() has completed loading librocprof-sys.so.
+// ompt_start_tool() returns nullptr when false, preventing a recursive-init-error
+// if librocprofiler-sdk.so DT_INIT fires the hook while get_indirect() is still
+// inside its static initializer.
+std::atomic<bool> g_ompt_safe{ false };
+// Set during ompt_start_tool() so the omp_get_max_threads() interposer below
+// returns a safe default while the OpenMP init lock is held.
+thread_local bool g_in_ompt_start_tool_dl = false;
+}  // namespace
+
 extern "C"
 {
     void rocprofsys_preinit_library(void)
@@ -638,7 +654,14 @@ extern "C"
 
     void rocprofsys_init_tooling(void)
     {
-        ROCPROFSYS_DL_INVOKE(get_indirect().rocprofsys_init_tooling_f);
+        // Load librocprof-sys.so with g_ompt_safe=false so that any
+        // ompt_start_tool() fired during dlopen (e.g. from
+        // librocprofiler-sdk.so DT_INIT) returns nullptr rather than
+        // recursively re-entering get_indirect()'s static initializer.
+        auto& _indirect = get_indirect();
+        // Library is now loaded; allow OMPT forwarding.
+        g_ompt_safe.store(true, std::memory_order_release);
+        ROCPROFSYS_DL_INVOKE(_indirect.rocprofsys_init_tooling_f);
     }
 
     void rocprofsys_init(const char* a, bool b, const char* c)
@@ -1180,8 +1203,53 @@ extern "C"
     ompt_start_tool_result_t* ompt_start_tool(unsigned int omp_version,
                                               const char*  runtime_version)
     {
-        return ROCPROFSYS_DL_INVOKE(get_indirect().ompt_start_tool_f, omp_version,
-                                    runtime_version);
+        // Guard: return nullptr while get_indirect() is loading librocprof-sys.so.
+        // librocprofiler-sdk.so DT_INIT calls dlsym("ompt_start_tool") which
+        // reaches here, and calling get_indirect() again would deadlock on the
+        // static-initializer guard (recursive_init_error).
+        if(!g_ompt_safe.load(std::memory_order_acquire))
+            return nullptr;
+        // Signal the omp_get_max_threads() interposer that it must return a
+        // safe default because the OpenMP init lock is held here.
+        g_in_ompt_start_tool_dl = true;
+        auto* _result = ROCPROFSYS_DL_INVOKE(get_indirect().ompt_start_tool_f,
+                                             omp_version, runtime_version);
+        g_in_ompt_start_tool_dl = false;
+        return _result;
+    }
+
+    // Interpose omp_get_max_threads() to prevent a deadlock.
+    //
+    // When ompt_start_tool() is active the OpenMP runtime holds its init lock.
+    // rocprofsys_init_tooling_hidden() -> timemory settings init calls
+    // omp_get_max_threads() which would try to re-acquire the already-held
+    // init lock on the same thread -> self-deadlock.
+    //
+    // When g_in_ompt_start_tool_dl is true we return OMP_NUM_THREADS (or
+    // hardware_concurrency()) so timemory can finish without touching the
+    // OpenMP runtime.
+    int omp_get_max_threads(void)  // NOLINT
+    {
+        if(g_in_ompt_start_tool_dl)
+        {
+            static int _default = []() -> int {
+                const char* v = getenv("OMP_NUM_THREADS");
+                if(v && *v)
+                {
+                    try
+                    {
+                        return std::max(1, std::stoi(v));
+                    } catch(...)
+                    {}
+                }
+                return static_cast<int>(std::thread::hardware_concurrency());
+            }();
+            return _default;
+        }
+        using func_t = int (*)();
+        static func_t _real =
+            reinterpret_cast<func_t>(dlsym(RTLD_NEXT, "omp_get_max_threads"));
+        return _real ? _real() : 1;
     }
 #endif
 }
@@ -1366,18 +1434,18 @@ rocprofsys_preload()
         // Resolves ompt_start_tool_f, the target of dl's exported ompt_start_tool,
         // before the OpenMP runtime searches for an OMPT tool.
         //
-        // Guard against recursive_init_error (AIPROFSYST-894, regression from the
-        // ROCM-25067 fix): on GPU OpenMP offloading binaries, the offload library's
+        // Guard against recursive_init_error:
+        // on GPU OpenMP offloading binaries, the offload library's
         // .init_array calls omp_offloading.descriptor_reg() before this library's
         // own init runs. That triggers HSA -> rocprofiler-register -> SDK client
         // discovery -> rocprofiler_configure -> get_indirect(), which starts loading
         // librocprof-sys.so. The linker then calls our .init_array as a NEEDED
-        // dependency of librocprof-sys.so -- and calling get_indirect() again here
+        // dependency of librocprof-sys.so - and calling get_indirect() again here
         // would re-enter its locked C++ static-init guard and throw
         // recursive_init_error.
         //
         // g_get_indirect_in_progress is a thread-local flag set inside get_indirect()
-        // just before the static-init guard for _instance locks. If it is already
+        // just before the static-init guard for s_instance locks. If it is already
         // true, get_indirect() is in progress on this thread and must not be called
         // again.
         if(get_env(env_vars::USE_OMPT, false) && !g_get_indirect_in_progress)
@@ -1497,6 +1565,17 @@ verify_instrumented_preloaded()
 }
 
 bool        _handle_preload = rocprofsys_preload();
+
+#if ROCPROFSYS_USE_OMPT > 0
+// Pre-load librocprof-sys.so when preloaded so that g_ompt_safe=true before
+// the OpenMP runtime's DT_INIT calls ompt_start_tool().
+bool _ompt_early_init = []() -> bool {
+    if(!get_rocprofsys_is_preloaded()) return false;
+    rocprofsys_init_tooling();
+    return true;
+}();
+#endif
+
 main_func_t main_real       = nullptr;
 init_func_t init_real       = nullptr;
 }  // namespace

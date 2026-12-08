@@ -29,6 +29,7 @@ rocprofiler_systems_custom_compilation(
     TARGET openmp-common
 )
 
+add_subdirectory(init-deadlock)
 add_subdirectory(cg)
 add_subdirectory(lu)
 add_subdirectory(fortran)
