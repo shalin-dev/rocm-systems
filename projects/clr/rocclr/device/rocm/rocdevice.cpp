@@ -3979,7 +3979,7 @@ hsa_queue_t* Device::acquireQueue(uint32_t queue_size_hint, bool coop_queue,
     extras.deviceMemRingBuf = (desc.flags & HSA_AMD_QUEUE_CREATE_DEVICE_MEM_RING_BUF) != 0;
     extras.largestAqlBarrierBitSlot = std::make_shared<std::atomic<uint64_t>>(kInvalidAqlSlot);
     if (DEBUG_CLR_SERIALIZE_AQL_PUBLISH) {
-      extras.aqlPublishTurn =
+      extras.serializeAqlPublish =
           std::make_shared<std::atomic<uint64_t>>(Hsa::queue_load_write_index_relaxed(queue));
     }
     // Leaving the ring base null makes MetaDataPreloader::HasMetadataQueue() false,
