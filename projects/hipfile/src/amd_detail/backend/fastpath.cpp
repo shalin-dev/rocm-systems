@@ -83,7 +83,8 @@ maybeDisableFastpath(int err)
  *          - hipErrorInvalidDevice if unable to lookup current device
  *          - hipErrorUnknown if rocr runtime does not return success
  *      - On ROCm >= 10.3 (HIP 7.18), a failure also sets the thread's last HIP
- *        error (see hipGetLastError())
+ *        error (see hipGetLastError()). Fastpath::_io_impl() clears it if the
+ *        failure came with a status, which hipFile reports as an errno value
  *  - ROCR Runtime (userspace)
  *      - repository: rocm-systems
  *      - file: projects/clr/rocclr/device/rocm/rocdevice.cpp
@@ -249,11 +250,20 @@ Fastpath::_io_impl(IoType type, shared_ptr<IFile> file, shared_ptr<IBuffer> buff
         }
     }
     catch (const std::system_error &e) {
+        // The kernel failed the IO with an errno, which is what hipFile
+        // reports. The HIP Runtime also recorded the failure as this thread's
+        // last HIP error, which says nothing more, so clear it rather than
+        // leave it for the caller's next HIP error check. hipGetLastError()
+        // resets the error as it returns it.
+        (void)Context<Hip>::get()->hipGetLastError();
         Context<StatsCollection>::get()->error(type, StatsBackend::Fastpath, size, buffer->getGpuId());
         maybeDisableFastpath(e.code().value());
         throw;
     }
     catch (...) {
+        // This includes Hip::RuntimeError, a HIP Runtime failure without an
+        // errno. Its HIP error is the only description of the failure, so
+        // it's left set for the caller to retrieve.
         Context<StatsCollection>::get()->error(type, StatsBackend::Fastpath, size, buffer->getGpuId());
         throw;
     }
@@ -286,8 +296,6 @@ Fastpath::is_fallback_eligible(std::exception_ptr e_ptr, ssize_t nbytes) const
 void
 Fastpath::on_fallback() const
 {
-    // Clear the HIP error set by a failed hipAmdFile{Read,Write}
-    // If the fallback backend successfully completes IO, we don't want a set
-    // HIP Runtime Error left around.
-    (void)Context<Hip>::get()->hipGetLastError();
+    // _io_impl() has already cleared the HIP error of a failed
+    // hipAmdFile{Read,Write}
 }
