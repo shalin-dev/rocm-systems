@@ -135,8 +135,10 @@ int run(uint64_t flags, uint32_t exec_mask, uint32_t mode, uint32_t *const *d,
     return fma(native_flags, exec_mask, mode, d, a, b, c, nullptr);
   }
 #if defined(RJ_ARITH_HAVE_X86_64_V4)
+  // Reporting keeps the inherited exact route and its exception classifier; the quiet
+  // semantics use the faster native-FMA backend below.
   if constexpr (Width == 32 && !Cdna) {
-    if (!condition && rocjitsu::arith::cpu_level_at_least(flags, RJ_CPU_X86_64_V4) &&
+    if (report && !condition && rocjitsu::arith::cpu_level_at_least(flags, RJ_CPU_X86_64_V4) &&
         rocjitsu::arith::div_fmas_exact_x86_64_v4(flags, exec_mask, d[0], a[0], b[0], c[0],
                                                   fp_status, mode)) {
       return RJ_ARITH_SUCCESS;
