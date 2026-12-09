@@ -1734,6 +1734,7 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  std::optional<config::ConfigParseScope> parse_scope{std::in_place};
   if (!load_dbt_guest_config())
     return 1;
 
@@ -1811,6 +1812,7 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  parse_scope.reset();
   if (daemon_mode && !has_app)
     return run_daemon_server(abs_config.c_str(), {}, -1, fabric_effect_trace);
 

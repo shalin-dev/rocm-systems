@@ -12,6 +12,7 @@
 #include "rocjitsu/config/pci_device_config.h"
 #include "rocjitsu/vm/amdgpu/arithmetic_policy.h"
 
+#include "embedded_schema.h"
 #include "flatbuffers/idl.h"
 #include "simulation_config_generated.h"
 #include "util/diagnostic.h"
@@ -20,6 +21,7 @@
 #include <charconv>
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -129,37 +131,71 @@ inline util::FailureOr<std::string> read_config_file(const std::string &path,
   return contents.str();
 }
 
-/// @brief Parse simulation-config JSON and consume the FlatBuffer while parser storage is alive.
-///
-/// @details FlatBuffers returns pointers into `Parser::builder_`. Keeping the
-/// parser local to this helper makes the lifetime explicit: callers must copy
-/// any values they need inside @p callback rather than retaining raw pointers.
-/// The callback must return util::FailureOr<T> or util::Result so parsing failures
-/// can be returned through the same result type.
+/// Reuse the embedded schema across related synchronous configuration reads.
+/// Only the active scope on this thread owns a parser. Callers still read and
+/// validate each input independently, including strict projections and overrides.
+class ConfigParseScope {
+public:
+  ConfigParseScope() : previous_(std::exchange(current_, this)) {}
+  ~ConfigParseScope() { current_ = previous_; }
+  ConfigParseScope(const ConfigParseScope &) = delete;
+  ConfigParseScope &operator=(const ConfigParseScope &) = delete;
+
+  static util::FailureOr<flatbuffers::DetachedBuffer> parse(const std::string &json,
+                                                            const std::string &schema_text,
+                                                            util::DiagnosticEmitter emit_error,
+                                                            bool skip_unexpected_fields) {
+    // Parser::Parse also accepts IDL directives that change the schema. Only
+    // reuse a parser for JSON objects under the self-contained embedded schema.
+    const size_t start = json.find_first_not_of(" \t\r\n");
+    ConfigParseScope *scope = current_ && schema_text == kEmbeddedSchema &&
+                                      start != std::string::npos && json[start] == '{'
+                                  ? current_
+                                  : nullptr;
+    auto parser = scope ? std::move(scope->parser_) : nullptr;
+    if (!parser) {
+      flatbuffers::IDLOptions options;
+      // Explicit cpu_dispatch_threads=1 differs from an omitted automatic setting.
+      options.force_defaults = true;
+      options.skip_unexpected_fields_in_json = skip_unexpected_fields;
+      parser = std::make_unique<flatbuffers::Parser>(options);
+      if (!parser->Parse(schema_text.c_str())) {
+        return emit_error.emit() << "Failed to parse schema: " << parser->error_;
+      }
+    }
+    parser->opts.skip_unexpected_fields_in_json = skip_unexpected_fields;
+    if (!parser->Parse(json.c_str())) {
+      return emit_error.emit() << "Failed to parse JSON config: " << parser->error_;
+    }
+    // A callback may recursively parse another configuration on this thread.
+    auto buffer = parser->builder_.Release();
+    if (scope)
+      scope->parser_ = std::move(parser);
+    return buffer;
+  }
+
+private:
+  inline static thread_local ConfigParseScope *current_ = nullptr;
+  ConfigParseScope *previous_;
+  std::unique_ptr<flatbuffers::Parser> parser_;
+};
+
+/// @brief Parse simulation-config JSON and consume the result inside @p callback.
+/// @details The FlatBuffer backing the callback's pointers is released on return.
+/// The callback must return util::FailureOr<T> or util::Result.
 /// @param emit_error Destination for failure diagnostics.
-/// @param skip_unexpected_fields Preserve the general simulation config's
-/// forward-compatible unknown-field behavior when true; use false for strict
-/// sub-configs whose misspelled keys could change execution behavior.
+/// @param skip_unexpected_fields Preserve forward-compatible unknown fields by
+/// default. Strict sub-configs override this to diagnose misspelled keys.
 template <typename Callback>
 auto with_parsed_simulation_config_json(const std::string &json, const std::string &schema_text,
                                         util::DiagnosticEmitter emit_error, Callback &&callback,
                                         bool skip_unexpected_fields = true)
     -> std::invoke_result_t<Callback, const fb::SimulationConfig *> {
-  flatbuffers::IDLOptions options;
-  // Preserve an explicit scalar default (notably cpu_dispatch_threads=1),
-  // whose meaning differs from an omitted automatic setting in JSON.
-  options.force_defaults = true;
-  flatbuffers::Parser parser(options);
-  parser.opts.skip_unexpected_fields_in_json = skip_unexpected_fields;
-  if (!parser.Parse(schema_text.c_str())) {
-    return emit_error.emit() << "Failed to parse schema: " << parser.error_;
-  }
-  if (!parser.Parse(json.c_str())) {
-    return emit_error.emit() << "Failed to parse JSON config: " << parser.error_;
-  }
-  const fb::SimulationConfig *config =
-      flatbuffers::GetRoot<fb::SimulationConfig>(parser.builder_.GetBufferPointer());
-  return std::forward<Callback>(callback)(config);
+  auto buffer = ConfigParseScope::parse(json, schema_text, emit_error, skip_unexpected_fields);
+  if (buffer.failed())
+    return util::Result::failure();
+  return std::forward<Callback>(callback)(
+      flatbuffers::GetRoot<fb::SimulationConfig>(buffer.value().data()));
 }
 
 /// @brief Reject unknown arithmetic fields without restricting unrelated config objects.

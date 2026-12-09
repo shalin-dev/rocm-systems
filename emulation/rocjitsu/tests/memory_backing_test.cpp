@@ -2532,6 +2532,45 @@ TEST_F(MemoryBackingDeathTest, InodeZeroSystemVAliasesShareTransactionStripe) {
   }
 }
 
+void check_read_only_offset_alias() {
+  const int fd = memfd_create("shared-offset", MFD_CLOEXEC);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(ftruncate(fd, 2 * kSize), 0);
+  const int reader = open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(reader, 0);
+  auto *all =
+      static_cast<char *>(mmap(nullptr, 2 * kSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+  ASSERT_NE(all, MAP_FAILED);
+  void *tail = mmap(nullptr, kSize, PROT_READ, MAP_SHARED, reader, kSize);
+  ASSERT_NE(tail, MAP_FAILED);
+  close(reader);
+  close(fd);
+
+  using Access = rocjitsu::amdgpu::LegacyAddressSpaceTestAccess;
+  rocjitsu::test::ScopedHostMappingObservation observation(true);
+  auto *stripe = Access::backing_atomic_mutex_for(all + kSize);
+  EXPECT_EQ(stripe, Access::backing_atomic_mutex_for(tail));
+
+  // Force a refresh through the text parser as on kernels without PROCMAP_QUERY.
+  set_syscall_error(SYS_ioctl, ENOTTY);
+  rocjitsu::host_mapping_lock().set_mapping_changes_observed(true);
+  EXPECT_EQ(stripe, Access::backing_atomic_mutex_for(all + kSize));
+  EXPECT_EQ(stripe, Access::backing_atomic_mutex_for(tail));
+
+  const auto lock = rocjitsu::host_mapping_lock().lock_exclusive();
+  EXPECT_EQ(munmap(all, 2 * kSize), 0);
+  EXPECT_EQ(munmap(tail, kSize), 0);
+}
+
+TEST_F(MemoryBackingDeathTest, ReadOnlyOffsetAliasSharesStripeWithAndWithoutProcmapQuery) {
+  ASSERT_EXIT(
+      {
+        check_read_only_offset_alias();
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
 void check_file_export_across_ipc_namespaces() {
   block_memfd_xattrs();
   const int backing = rocjitsu::create_memory_backing(4096);

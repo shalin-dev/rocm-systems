@@ -2003,7 +2003,7 @@ bool Lds::try_dense_transfer(std::span<const uint64_t> addresses, uint32_t bytes
                              uint64_t base, uint64_t end, uint8_t *dst, const uint8_t *src) {
   assert(addresses.size() == 32 || addresses.size() == 64);
   assert((dst != nullptr) != (src != nullptr));
-  end = std::min<uint64_t>(end, data_.size());
+  end = std::min<uint64_t>(end, materialized_bytes_);
   if (end < base || bytes_per_lane == 0 || bytes_per_lane > end - base) {
     return false;
   }
@@ -2015,9 +2015,9 @@ bool Lds::try_dense_transfer(std::span<const uint64_t> addresses, uint32_t bytes
       bytes <= end - first &&
       contiguous_ds_lanes(addresses.data(), active, bytes_per_lane, bytes) == addresses.size()) {
     if (dst) {
-      std::memcpy(dst, data_.data() + first, bytes);
+      std::memcpy(dst, data_.get() + first, bytes);
     } else {
-      std::memcpy(data_.data() + first, src, bytes);
+      std::memcpy(data_.get() + first, src, bytes);
     }
     return true;
   }
@@ -2034,7 +2034,7 @@ bool Lds::try_dense_transfer(std::span<const uint64_t> addresses, uint32_t bytes
   }
 
   const auto transfer = [&]<unsigned Bytes>() {
-    auto *backing = data_.data();
+    auto *backing = data_.get();
     if (auto *out = dst) {
       for (uint64_t address : addresses) {
         std::memcpy(out, backing + address, Bytes);
