@@ -1779,6 +1779,7 @@ hipError_t hipGraphAddChildGraphNode(hipGraphNode_t* pGraphNode, hipGraph_t grap
   HIP_INIT_API(hipGraphAddChildGraphNode, pGraphNode, pDependencies, numDependencies, childGraph);
   if (pGraphNode == nullptr || graph == nullptr ||
       (numDependencies > 0 && pDependencies == nullptr) || childGraph == nullptr ||
+      !hip::Graph::isGraphValid(reinterpret_cast<hip::Graph*>(childGraph)) ||
       reinterpret_cast<hip::Graph*>(childGraph)->IsMovedIntoNode()) {
     HIP_RETURN(hipErrorInvalidValue);
   }
@@ -1873,6 +1874,7 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* pGraphExec, hipGraph_t graph,
                                hipGraphNode_t* pErrorNode, char* pLogBuffer, size_t bufferSize) {
   HIP_INIT_API(hipGraphInstantiate, pGraphExec, graph);
   if (pGraphExec == nullptr || graph == nullptr ||
+      !hip::Graph::isGraphValid(reinterpret_cast<hip::Graph*>(graph)) ||
       reinterpret_cast<hip::Graph*>(graph)->IsMovedIntoNode()) {
     HIP_RETURN(hipErrorInvalidValue);
   }
@@ -1897,6 +1899,7 @@ hipError_t hipGraphInstantiateWithFlags(hipGraphExec_t* pGraphExec, hipGraph_t g
   // A graph moved into a child graph node is owned by its parent and cannot be
   // instantiated on its own, same as hipGraphInstantiate/hipGraphInstantiateWithParams.
   if (pGraphExec == nullptr || graph == nullptr ||
+      !hip::Graph::isGraphValid(reinterpret_cast<hip::Graph*>(graph)) ||
       reinterpret_cast<hip::Graph*>(graph)->IsMovedIntoNode()) {
     HIP_RETURN(hipErrorInvalidValue);
   }
@@ -1915,6 +1918,7 @@ hipError_t hipGraphInstantiateWithParams(hipGraphExec_t* pGraphExec, hipGraph_t 
                                          hipGraphInstantiateParams* instantiateParams) {
   HIP_INIT_API(hipGraphInstantiateWithParams, pGraphExec, graph, instantiateParams);
   if (pGraphExec == nullptr || graph == nullptr || instantiateParams == nullptr ||
+      !hip::Graph::isGraphValid(reinterpret_cast<hip::Graph*>(graph)) ||
       reinterpret_cast<hip::Graph*>(graph)->IsMovedIntoNode()) {
     HIP_RETURN(hipErrorInvalidValue);
   }
@@ -3068,6 +3072,7 @@ hipError_t hipGraphExecUpdate(hipGraphExec_t hGraphExec, hipGraph_t hGraph,
   // parameter check
   if (hGraphExec == nullptr || hGraph == nullptr || hErrorNode_out == nullptr ||
       updateResult_out == nullptr ||
+      !hip::Graph::isGraphValid(reinterpret_cast<hip::Graph*>(hGraph)) ||
       reinterpret_cast<hip::Graph*>(hGraph)->IsMovedIntoNode()) {
     HIP_RETURN(hipErrorInvalidValue);
   }
