@@ -33,6 +33,13 @@ transferred. A return value of ``-1`` signals a system error; check
 corresponding ``hipFileOpError_t`` code. Use ``IS_HIPFILE_ERR`` and
 ``HIPFILE_ERRSTR`` (passing the absolute value) to inspect such errors.
 
+When the kernel fails a read or write, the HIP Runtime records an error of its
+own as the calling thread's last HIP error. ``errno`` describes the failure, so
+hipFile clears that HIP error before it returns ``-1``. When
+``-hipFileHipDriverError`` is returned, a HIP Runtime call failed, and its
+error stays set; retrieve it with ``hipGetLastError()`` or
+``hipPeekAtLastError()``.
+
 Error types
 ===============
 

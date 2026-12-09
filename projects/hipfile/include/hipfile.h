@@ -556,9 +556,9 @@ hipFileError_t hipFileBufDeregister(const void *buffer_base);
  *
  * \max_io_size_note
  *
- * @note A failed read may leave the HIP Runtime's last error set, even when
- *       -1 is returned. The return value and `errno` describe the failure.
- *       Call hipGetLastError() to clear it.
+ * @note When the kernel fails a read, the HIP Runtime records an error of its
+ *       own as the calling thread's last HIP error. `errno` describes the
+ *       failure, so hipFile clears that HIP error before it returns -1.
  *
  * @return if >= 0: Number of bytes read
  * @return if -1:   System error (check `errno` for the specific error)
@@ -582,9 +582,9 @@ ssize_t hipFileRead(hipFileHandle_t fh, void *buffer_base, size_t size, hoff_t f
  *
  * \max_io_size_note
  *
- * @note A failed write may leave the HIP Runtime's last error set, even when
- *       -1 is returned. The return value and `errno` describe the failure.
- *       Call hipGetLastError() to clear it.
+ * @note When the kernel fails a write, the HIP Runtime records an error of
+ *       its own as the calling thread's last HIP error. `errno` describes the
+ *       failure, so hipFile clears that HIP error before it returns -1.
  *
  * @return if >= 0: Number of bytes written
  * @return if -1:   System error (check `errno` for the specific error)
@@ -907,6 +907,10 @@ void hipFileBatchIODestroy(hipFileBatchHandle_t batch_idp);
  *       holds the number of bytes read, or a negative value if the read failed.
  *       Keep `size_p`, `file_offset_p`, `buffer_offset_p`, and `bytes_read_p`
  *       valid until then. If the call returns an error, nothing was queued.
+ * @note When the kernel fails the read, the HIP Runtime records an error of
+ *       its own as the last HIP error of the thread that ran the read, which
+ *       is the calling thread when the read is synchronous. hipFile clears
+ *       that HIP error.
  * @note `hipStreamPerThread` and `hipStreamLegacy` are synchronous too. Async I/O on any other
  *       unregistered stream runs without registering it; registering a stream with
  *       `hipFileStreamRegister()` is optional and only improves performance.
@@ -942,6 +946,10 @@ hipFileError_t hipFileReadAsync(hipFileHandle_t fh, void *buffer_base, size_t *s
  *       holds the number of bytes written, or a negative value if the write failed.
  *       Keep `size_p`, `file_offset_p`, `buffer_offset_p`, and `bytes_written_p`
  *       valid until then. If the call returns an error, nothing was queued.
+ * @note When the kernel fails the write, the HIP Runtime records an error of
+ *       its own as the last HIP error of the thread that ran the write, which
+ *       is the calling thread when the write is synchronous. hipFile clears
+ *       that HIP error.
  * @note `hipStreamPerThread` and `hipStreamLegacy` are synchronous too. Async I/O on any other
  *       unregistered stream runs without registering it; registering a stream with
  *       `hipFileStreamRegister()` is optional and only improves performance.
