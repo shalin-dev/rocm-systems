@@ -28,7 +28,15 @@ FIELD = re.compile(rf"field ({IDENT})\.({IDENT}) \d+ \d+ \d+")
 CONSTANT = re.compile(rf"constant ({IDENT}) \d+")
 STRING = re.compile(rf"string ({IDENT}) .*")
 RUST_KEYWORDS = {
-    "type", "self", "Self", "super", "crate", "async", "await", "move", "ref"
+    "type",
+    "self",
+    "Self",
+    "super",
+    "crate",
+    "async",
+    "await",
+    "move",
+    "ref",
 }
 EXPECTED_RECORDS = 1363  # Pinned C snapshot; update only with the headers.
 
@@ -49,12 +57,14 @@ def check_mirror(source: Path) -> None:
     upstream = {p.relative_to(source) for p in source.rglob("*.h")}
     local = {p.relative_to(mirror) for p in mirror.rglob("*.h")}
     if not upstream or upstream != local:
-        raise ValueError(f"AMDF header inventory differs at {source}: {sorted(upstream ^ local)}")
+        raise ValueError(
+            f"AMDF header inventory differs at {source}: {sorted(upstream ^ local)}"
+        )
     for name in sorted(upstream):
         original = (source / name).read_bytes()
         if not original.startswith(HRX_NOTICE):
             raise ValueError(f"unrecognized HRX notice in {name}")
-        if (mirror / name).read_bytes() != AMD_NOTICE + original[len(HRX_NOTICE):]:
+        if (mirror / name).read_bytes() != AMD_NOTICE + original[len(HRX_NOTICE) :]:
             raise ValueError(f"{name} differs from HRX beyond the notice replacement")
     print(f"{len(upstream)} AMDF header bodies match HRX byte for byte")
 
@@ -111,8 +121,12 @@ def rust_probe(c_lines: list[str]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--hrx-system", type=Path, help="verify against this HRX System checkout")
-    source.add_argument("--c-probe", type=Path, help="use the C layout probe built by CMake")
+    source.add_argument(
+        "--hrx-system", type=Path, help="verify against this HRX System checkout"
+    )
+    source.add_argument(
+        "--c-probe", type=Path, help="use the C layout probe built by CMake"
+    )
     args = parser.parse_args()
     headers = HEADERS
     if args.hrx_system:
@@ -148,8 +162,11 @@ def main() -> int:
         rust_lines = run([str(rust_binary)]).splitlines()
     if c_lines != rust_lines:
         differences = difflib.unified_diff(
-            c_lines, rust_lines, fromfile="C headers",
-            tofile="Rust bindings", lineterm=""
+            c_lines,
+            rust_lines,
+            fromfile="C headers",
+            tofile="Rust bindings",
+            lineterm="",
         )
         print("\n".join(list(differences)[:80]), file=sys.stderr)
         return 1

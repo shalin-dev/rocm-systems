@@ -32,7 +32,11 @@ HOSTS = {
 
 def validate_host(processor: str, host: str, system: str = "Linux") -> None:
     if system == "Windows":
-        expected = "x86_64-pc-windows-msvc" if processor.lower() in ("x86_64", "amd64") else None
+        expected = (
+            "x86_64-pc-windows-msvc"
+            if processor.lower() in ("x86_64", "amd64")
+            else None
+        )
     elif system == "Linux":
         expected = HOSTS.get(processor.lower())
     else:
@@ -43,7 +47,9 @@ def validate_host(processor: str, host: str, system: str = "Linux") -> None:
         )
 
 
-def rust_flags(environment: dict[str, str], compiler: str, system: str = "Linux") -> str:
+def rust_flags(
+    environment: dict[str, str], compiler: str, system: str = "Linux"
+) -> str:
     # Cargo's encoded form separates arguments with ASCII unit separators.
     # Preserve that form; otherwise tokenize the conventional RUSTFLAGS.
     encoded = environment.get("CARGO_ENCODED_RUSTFLAGS")
@@ -114,7 +120,9 @@ def main() -> None:
         # Keep the selection fixed across regeneration and Cargo working dirs.
         args.addrlib_source = os.path.abspath(args.addrlib_source)
         if not (Path(args.addrlib_source) / "inc" / "addrinterface.h").is_file():
-            raise ValueError(f"AddrLib source tree is incomplete: {args.addrlib_source}")
+            raise ValueError(
+                f"AddrLib source tree is incomplete: {args.addrlib_source}"
+            )
     addrlib_source = args.addrlib_source or str(
         args.source / "image" / "rocaddr3" / "vendor" / "addrlib"
     )
@@ -130,7 +138,9 @@ def main() -> None:
         "ROCADDR_SOURCE_DIR": addrlib_source,
         "PATH": str(args.lld.parent) + os.pathsep + os.environ.get("PATH", ""),
         "CARGO_ENCODED_RUSTFLAGS": rust_flags(
-            dict(os.environ), str(args.lld if args.system == "Windows" else args.compiler), args.system
+            dict(os.environ),
+            str(args.lld if args.system == "Windows" else args.compiler),
+            args.system,
         ),
     }
     if args.jobs:
