@@ -3279,11 +3279,17 @@ class GraphMemsetNode : public GraphNode {
     if (status != hipSuccess) {
       return status;
     }
+    if (!AMD_DIRECT_DISPATCH) {
+      WorkerThreadLock_.lock();
+    }
     if (memsetParams_.height == 1 && depth_ == 1) {
       size_t sizeBytes = memsetParams_.width * memsetParams_.elementSize;
       size_t offset = 0;
       amd::Memory* memObj = getMemoryObjectForCurrentDevice(memsetParams_.dst, offset);
       if (memObj == nullptr) {
+        if (!AMD_DIRECT_DISPATCH) {
+          WorkerThreadLock_.unlock();
+        }
         return hipErrorInvalidValue;
       }
       status = ihipMemsetCommand(commands_, memObj, memsetParams_.value, memsetParams_.elementSize,
@@ -3292,6 +3298,9 @@ class GraphMemsetNode : public GraphNode {
       size_t offset = 0;
       amd::Memory* memObj = getMemoryObjectForCurrentDevice(memsetParams_.dst, offset);
       if (memObj == nullptr) {
+        if (!AMD_DIRECT_DISPATCH) {
+          WorkerThreadLock_.unlock();
+        }
         return hipErrorInvalidValue;
       }
       status = ihipMemset3DCommand(
@@ -3301,6 +3310,9 @@ class GraphMemsetNode : public GraphNode {
           memObj, offset, memsetParams_.value,
           {memsetParams_.width * memsetParams_.elementSize, memsetParams_.height, depth_}, stream,
           memsetParams_.elementSize);
+    }
+    if (!AMD_DIRECT_DISPATCH) {
+      WorkerThreadLock_.unlock();
     }
     return status;
   }
@@ -3813,6 +3825,9 @@ class GraphMemAllocNode final : public GraphNode {
                                            &mapped_, &phys_ptr_);
         commands_.push_back(cmd);
         size_t offset = 0;
+        if (!AMD_DIRECT_DISPATCH) {
+          WorkerThreadLock_.lock();
+        }
         // Check if memory was already added after first reserve
         if (getMemoryObjectForCurrentDevice(node_params_.dptr, offset) == nullptr) {
           // Map VA in the accessible space because the graph execution still has
@@ -3821,6 +3836,9 @@ class GraphMemAllocNode final : public GraphNode {
           // runtime can't keep a valid mapping since it doesn't know if the graph will
           // be executed again
           amd::MemObjMap::AddMemObj(node_params_.dptr, va_);
+        }
+        if (!AMD_DIRECT_DISPATCH) {
+          WorkerThreadLock_.unlock();
         }
         ClPrint(amd::LOG_DETAIL_DEBUG, amd::LOG_MEM_POOL, "Graph MemAlloc create: %p", node_params_.dptr);
       }
