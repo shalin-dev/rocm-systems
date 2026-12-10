@@ -2391,12 +2391,12 @@ void VirtualGPU::writePacketToRingBuffer(const AqlSlotReservation& reservation, 
 }
 
 // ================================================================================================
-void VirtualGPU::ringQueueDoorbell(uint64_t index) {
+void VirtualGPU::ringQueueDoorbell(uint64_t index, bool force_fence) {
   if (doorbell_ptr_) {
     // MOVDIR64B closes the WC buffer itself; a serialized publish already fenced the header.
     amd::ringDoorbell(doorbell_ptr_, index,
-                      use_movdir64b_ ||
-                          (serialize_aql_publish_ != nullptr && device_mem_ring_buf_));
+                      !force_fence && (use_movdir64b_ ||
+                                       (serialize_aql_publish_ != nullptr && device_mem_ring_buf_)));
   } else {
     Hsa::signal_store_screlease(gpu_queue_->doorbell_signal, index);
   }
@@ -3298,11 +3298,8 @@ bool VirtualGPU::dispatchAqlPacketBatchFlat(const amd::AlignedVector64<uint8_t>&
 
     SerializeAqlPublishEnd(reservation);
 
-    if (doorbell_ptr_) {
-      amd::ringDoorbell(doorbell_ptr_, chunkLastIndex);
-    } else {
-      Hsa::signal_store_screlease(gpu_queue_->doorbell_signal, chunkLastIndex);
-    }
+    // Keeps this path's unconditional fence; it publishes its own headers.
+    ringQueueDoorbell(chunkLastIndex, /*force_fence=*/true);
 
     chunkStart = chunkEnd;
     chunk_size = nextChunkSize;

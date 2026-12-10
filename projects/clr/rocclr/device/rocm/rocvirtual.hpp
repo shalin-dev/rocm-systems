@@ -1135,7 +1135,8 @@ class VirtualGPU : public device::VirtualDevice {
                                AqlPacket* packet, uint16_t header, uint16_t rest);
 
   //! Ring the queue doorbell via direct UC store or ROCr signal.
-  void ringQueueDoorbell(uint64_t index);
+  //! |force_fence| keeps the fence for callers that publish headers without writePacketToRingBuffer.
+  void ringQueueDoorbell(uint64_t index, bool force_fence = false);
 
   //! Snapshot shared barrier state before atomically reserving AQL queue slots. Spins until
   //! the ring has room for all \p packet_count slots, so the write index never leads the read
