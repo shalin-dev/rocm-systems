@@ -705,13 +705,18 @@ void MemoryAsyncBatchCopy::BroadcastTest() {
 void MemoryAsyncBatchCopy::SwapTest() {
   Banner("swap");
   const Ctx c = MakeCtx(this);
-  if (!c.sdma_ops) {
-    rocrtst::SkipCurrentTest("swap needs SDMA (HSA_ENABLE_SDMA=0 or a full-profile agent)");
+  if (!c.swap) {
+    rocrtst::SkipCurrentTest("the agent reports no swap support (SDMA and shader blit both absent)");
     return;
   }
 
-  // Single swap.
-  const size_t sizes[] = {64, 4096, 65536, 1 << 20};
+  // Single swap, across sizes chosen to also cover: a size not a multiple of
+  // the shader's 16-byte vectorization chunk, and a size that leaves a 1, 9 or
+  // 15-byte tail past the shader's unrolled body. Every size here must
+  // round-trip correctly whichever engine serves it.
+  const size_t sizes[] = {1,         16,    64,        256,   1000,  4096,  4096 + 1,
+                          7,         13,    33,        127,   65536, 65536 + 9,
+                          4097,      65537, 1 << 20,   (1 << 20) + 15};
   for (const size_t size : sizes) {
     Resources res;
     uint8_t* h_a = static_cast<uint8_t*>(AllocHost(res, c, size));
@@ -815,6 +820,380 @@ void MemoryAsyncBatchCopy::SwapTest() {
       ASSERT_TRUE(SameBytes(h_out + off + entry_sizes[e], h_b + off + entry_sizes[e],
                             kStride - entry_sizes[e], what + " second buffer tail"));
     }
+  }
+
+  // A large transfer, spot-checked rather than fully verified byte-for-byte so
+  // the size sweep above stays the exact check and this stays a smoke test of
+  // the large-size path.
+  {
+    Resources res;
+    constexpr size_t kLarge = 100 * 1024 * 1024;
+    void* dev_a = AllocDev(res, c, kLarge);
+    if (!dev_a) return;
+    void* dev_b = AllocDev(res, c, kLarge);
+    if (!dev_b) return;
+    uint8_t* h_a = static_cast<uint8_t*>(AllocHost(res, c, kLarge));
+    if (!h_a) return;
+    uint8_t* h_b = static_cast<uint8_t*>(AllocHost(res, c, kLarge));
+    if (!h_b) return;
+    memset(h_a, 0xAA, kLarge);
+    memset(h_b, 0x55, kLarge);
+    ASSERT_TRUE(Stage(res, dev_a, c.gpu, h_a, c.cpu, kLarge));
+    ASSERT_TRUE(Stage(res, dev_b, c.gpu, h_b, c.cpu, kLarge));
+
+    hsa_signal_t done;
+    ASSERT_TRUE(NewSignal(res, 1, &done));
+    hsa_amd_memory_copy_op_t op = NewOp(HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP, done);
+    op.src = dev_a;
+    op.src_agent = c.gpu;
+    op.dst = dev_b;
+    op.dst_agent = c.gpu;
+    op.src_size = kLarge;
+    op.dst_size = kLarge;
+    std::vector<hsa_amd_memory_copy_op_t> large_ops = {op};
+    ASSERT_TRUE(RunBatch(res, large_ops, done, "100 MiB swap"));
+
+    memset(h_a, 0, kLarge);
+    memset(h_b, 0, kLarge);
+    ASSERT_TRUE(Stage(res, h_a, c.cpu, dev_a, c.gpu, kLarge));
+    ASSERT_TRUE(Stage(res, h_b, c.cpu, dev_b, c.gpu, kLarge));
+    EXPECT_EQ(0x55, h_a[0]) << "100 MiB swap: first buffer start";
+    EXPECT_EQ(0x55, h_a[kLarge - 1]) << "100 MiB swap: first buffer end";
+    EXPECT_EQ(0xAA, h_b[0]) << "100 MiB swap: second buffer start";
+    EXPECT_EQ(0xAA, h_b[kLarge - 1]) << "100 MiB swap: second buffer end";
+  }
+
+  // Same buffer named on both sides of the op: accepted, and every byte must
+  // round-trip to itself.
+  {
+    Resources res;
+    constexpr size_t kSize = 4096;
+    void* dev = AllocDev(res, c, kSize);
+    if (!dev) return;
+    uint8_t* h = static_cast<uint8_t*>(AllocHost(res, c, kSize));
+    if (!h) return;
+    uint8_t* h_out = static_cast<uint8_t*>(AllocHost(res, c, kSize));
+    if (!h_out) return;
+    FillPattern(h, kSize, 9);
+    ASSERT_TRUE(Stage(res, dev, c.gpu, h, c.cpu, kSize));
+
+    hsa_signal_t done;
+    ASSERT_TRUE(NewSignal(res, 1, &done));
+    hsa_amd_memory_copy_op_t op = NewOp(HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP, done);
+    op.src = dev;
+    op.src_agent = c.gpu;
+    op.dst = dev;
+    op.dst_agent = c.gpu;
+    op.src_size = kSize;
+    op.dst_size = kSize;
+    std::vector<hsa_amd_memory_copy_op_t> same_buf_ops = {op};
+    ASSERT_TRUE(RunBatch(res, same_buf_ops, done, "same-buffer swap"));
+
+    ASSERT_TRUE(Stage(res, h_out, c.cpu, dev, c.gpu, kSize));
+    ASSERT_TRUE(SameBytes(h_out, h, kSize, "same-buffer swap"));
+  }
+
+  // Swapping twice restores the original contents of both buffers.
+  {
+    Resources res;
+    constexpr size_t kSize = 8192;
+    void* dev_a = AllocDev(res, c, kSize);
+    if (!dev_a) return;
+    void* dev_b = AllocDev(res, c, kSize);
+    if (!dev_b) return;
+    uint8_t* h_a = static_cast<uint8_t*>(AllocHost(res, c, kSize));
+    if (!h_a) return;
+    uint8_t* h_b = static_cast<uint8_t*>(AllocHost(res, c, kSize));
+    if (!h_b) return;
+    uint8_t* h_out = static_cast<uint8_t*>(AllocHost(res, c, kSize));
+    if (!h_out) return;
+    FillPattern(h_a, kSize, 3);
+    FillPattern(h_b, kSize, 4);
+    ASSERT_TRUE(Stage(res, dev_a, c.gpu, h_a, c.cpu, kSize));
+    ASSERT_TRUE(Stage(res, dev_b, c.gpu, h_b, c.cpu, kSize));
+
+    for (int i = 0; i < 2; ++i) {
+      hsa_signal_t done;
+      ASSERT_TRUE(NewSignal(res, 1, &done));
+      hsa_amd_memory_copy_op_t op = NewOp(HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP, done);
+      op.src = dev_a;
+      op.src_agent = c.gpu;
+      op.dst = dev_b;
+      op.dst_agent = c.gpu;
+      op.src_size = kSize;
+      op.dst_size = kSize;
+      std::vector<hsa_amd_memory_copy_op_t> dswap_ops = {op};
+      ASSERT_TRUE(RunBatch(res, dswap_ops, done, "double swap"));
+    }
+
+    ASSERT_TRUE(Stage(res, h_out, c.cpu, dev_a, c.gpu, kSize));
+    ASSERT_TRUE(SameBytes(h_out, h_a, kSize, "double swap first buffer"));
+    ASSERT_TRUE(Stage(res, h_out, c.cpu, dev_b, c.gpu, kSize));
+    ASSERT_TRUE(SameBytes(h_out, h_b, kSize, "double swap second buffer"));
+  }
+
+  // Chained swaps (A<->B, B<->C, C<->A) land on a cyclic rotation.
+  {
+    Resources res;
+    constexpr size_t kSize = 4096;
+    void* dev_a = AllocDev(res, c, kSize);
+    if (!dev_a) return;
+    void* dev_b = AllocDev(res, c, kSize);
+    if (!dev_b) return;
+    void* dev_c = AllocDev(res, c, kSize);
+    if (!dev_c) return;
+    uint8_t* h = static_cast<uint8_t*>(AllocHost(res, c, kSize));
+    if (!h) return;
+
+    memset(h, 0xAA, kSize);
+    ASSERT_TRUE(Stage(res, dev_a, c.gpu, h, c.cpu, kSize));
+    memset(h, 0xBB, kSize);
+    ASSERT_TRUE(Stage(res, dev_b, c.gpu, h, c.cpu, kSize));
+    memset(h, 0xCC, kSize);
+    ASSERT_TRUE(Stage(res, dev_c, c.gpu, h, c.cpu, kSize));
+
+    auto swap_pair = [&](void* x, void* y, const char* what) {
+      hsa_signal_t done;
+      ASSERT_TRUE(NewSignal(res, 1, &done));
+      hsa_amd_memory_copy_op_t op = NewOp(HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP, done);
+      op.src = x;
+      op.src_agent = c.gpu;
+      op.dst = y;
+      op.dst_agent = c.gpu;
+      op.src_size = kSize;
+      op.dst_size = kSize;
+      std::vector<hsa_amd_memory_copy_op_t> pair_ops = {op};
+      ASSERT_TRUE(RunBatch(res, pair_ops, done, what));
+    };
+    swap_pair(dev_a, dev_b, "chained swap: A<->B");
+    swap_pair(dev_b, dev_c, "chained swap: B<->C");
+    swap_pair(dev_c, dev_a, "chained swap: C<->A");
+
+    // Final state: A=0xAA, B=0xCC, C=0xBB.
+    ASSERT_TRUE(Stage(res, h, c.cpu, dev_a, c.gpu, kSize));
+    EXPECT_TRUE(std::all_of(h, h + kSize, [](uint8_t v) { return v == 0xAA; }))
+        << "chained swap: buffer A";
+    ASSERT_TRUE(Stage(res, h, c.cpu, dev_b, c.gpu, kSize));
+    EXPECT_TRUE(std::all_of(h, h + kSize, [](uint8_t v) { return v == 0xCC; }))
+        << "chained swap: buffer B";
+    ASSERT_TRUE(Stage(res, h, c.cpu, dev_c, c.gpu, kSize));
+    EXPECT_TRUE(std::all_of(h, h + kSize, [](uint8_t v) { return v == 0xBB; }))
+        << "chained swap: buffer C";
+  }
+
+  // A swap submitted behind a dependency signal must not touch either buffer
+  // until the dependency is released.
+  {
+    Resources res;
+    constexpr size_t kSize = 4096;
+    void* dev_a = AllocDev(res, c, kSize);
+    if (!dev_a) return;
+    void* dev_b = AllocDev(res, c, kSize);
+    if (!dev_b) return;
+    uint8_t* h_a = static_cast<uint8_t*>(AllocHost(res, c, kSize));
+    if (!h_a) return;
+    uint8_t* h_b = static_cast<uint8_t*>(AllocHost(res, c, kSize));
+    if (!h_b) return;
+    uint8_t* h_out = static_cast<uint8_t*>(AllocHost(res, c, kSize));
+    if (!h_out) return;
+    FillPattern(h_a, kSize, 5);
+    FillPattern(h_b, kSize, 6);
+    ASSERT_TRUE(Stage(res, dev_a, c.gpu, h_a, c.cpu, kSize));
+    ASSERT_TRUE(Stage(res, dev_b, c.gpu, h_b, c.cpu, kSize));
+
+    hsa_signal_t gate;
+    ASSERT_TRUE(NewSignal(res, 1, &gate));
+    hsa_signal_t done;
+    ASSERT_TRUE(NewSignal(res, 1, &done));
+    hsa_amd_memory_copy_op_t op = NewOp(HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP, done);
+    op.src = dev_a;
+    op.src_agent = c.gpu;
+    op.dst = dev_b;
+    op.dst_agent = c.gpu;
+    op.src_size = kSize;
+    op.dst_size = kSize;
+    ASSERT_EQ(HSA_STATUS_SUCCESS, Submit(res, &op, 1, 1, &gate));
+
+    // Without SDMA the runtime may wait for the dependency inside the call, so
+    // this check only applies when the gate was still closed when it ran.
+    if (hsa_signal_load_scacquire(gate) != 0) {
+      ASSERT_TRUE(Stage(res, h_out, c.cpu, dev_a, c.gpu, kSize));
+      EXPECT_TRUE(SameBytes(h_out, h_a, kSize, "swap behind a dependency: unreleased"));
+    }
+    hsa_signal_store_screlease(gate, 0);
+    ASSERT_TRUE(WaitDone(res, done, "swap behind a dependency"));
+
+    ASSERT_TRUE(Stage(res, h_out, c.cpu, dev_a, c.gpu, kSize));
+    ASSERT_TRUE(SameBytes(h_out, h_b, kSize, "swap behind a dependency: first buffer"));
+    ASSERT_TRUE(Stage(res, h_out, c.cpu, dev_b, c.gpu, kSize));
+    ASSERT_TRUE(SameBytes(h_out, h_a, kSize, "swap behind a dependency: second buffer"));
+  }
+
+  // Regression: a multi-dispatch swap completes via a trailing barrier, which
+  // does not time the copy, so profiling must report HSA_STATUS_ERROR rather
+  // than a window timing the barrier itself.
+  {
+    ASSERT_EQ(HSA_STATUS_SUCCESS, hsa_amd_profiling_async_copy_enable(true));
+    auto timed_swap = [&](uint32_t num_entries, const size_t* entry_sizes,
+                          bool single_dispatch) -> bool {
+      Resources res;
+      std::vector<void*> a(num_entries), b(num_entries);
+      std::vector<hsa_agent_t> dst_agents(num_entries, c.gpu);
+      for (uint32_t e = 0; e < num_entries; ++e) {
+        a[e] = AllocDev(res, c, entry_sizes[e]);
+        if (!a[e]) return false;
+        b[e] = AllocDev(res, c, entry_sizes[e]);
+        if (!b[e]) return false;
+      }
+      hsa_signal_t done;
+      if (!NewSignal(res, 1, &done)) return false;
+      hsa_amd_memory_copy_op_t op = NewOp(HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP, done);
+      op.num_entries = static_cast<uint16_t>(num_entries);
+      op.src_list = a.data();
+      op.src_agent = c.gpu;
+      op.dst_list = b.data();
+      op.dst_agent_list = dst_agents.data();
+      std::vector<size_t> sizes_vec(entry_sizes, entry_sizes + num_entries);
+      op.size_list = sizes_vec.data();
+
+      const hsa_status_t st = Submit(res, &op, 1);
+      EXPECT_EQ(HSA_STATUS_SUCCESS, st);
+      if (st != HSA_STATUS_SUCCESS) return false;
+      if (!WaitDone(res, done, "profiled swap")) return false;
+
+      hsa_amd_profiling_async_copy_time_t time = {0, 0};
+      const hsa_status_t time_status = hsa_amd_profiling_get_async_copy_time(done, &time);
+      if (single_dispatch) {
+        EXPECT_EQ(HSA_STATUS_SUCCESS, time_status)
+            << "single-dispatch swap must report a real profiling window";
+        EXPECT_NE(0u, time.start) << "profiling window start was never populated";
+        EXPECT_GT(time.end, time.start) << "profiling window did not advance";
+      } else {
+        EXPECT_EQ(HSA_STATUS_ERROR, time_status)
+            << "multi-dispatch swap must not report a profiling window - its only signal "
+               "belongs to the trailing barrier, not the copy";
+      }
+      return true;
+    };
+
+    constexpr size_t kTotalBytes = 64ull * 1024 * 1024;
+    size_t single_size[1] = {kTotalBytes};
+    size_t multi_size[2] = {kTotalBytes / 2, kTotalBytes / 2};
+    timed_swap(1, single_size, /*single_dispatch=*/true);
+    timed_swap(2, multi_size, /*single_dispatch=*/false);
+
+    // A batch spanning two queue reservations: many small entries against one
+    // big entry of the same total size.
+    constexpr uint32_t kManyEntries = 40;
+    constexpr size_t kPerEntryBytes = 1ull * 1024 * 1024;
+    std::vector<size_t> many_sizes(kManyEntries, kPerEntryBytes);
+    size_t one_big_size[1] = {kManyEntries * kPerEntryBytes};
+    timed_swap(1, one_big_size, /*single_dispatch=*/true);
+    timed_swap(kManyEntries, many_sizes.data(), /*single_dispatch=*/false);
+
+    ASSERT_EQ(HSA_STATUS_SUCCESS, hsa_amd_profiling_async_copy_enable(false));
+  }
+
+  // Regression: a reservation sized to use every queue slot could leave no
+  // room for the trailing barrier, so the completion signal never decrements.
+  // This only exercises the shader-blit path's reservation accounting - an
+  // SDMA swap packet bypasses it entirely - so it needs HSA_ENABLE_SDMA=0.
+  {
+    const char* sdma_env = getenv("HSA_ENABLE_SDMA");
+    const bool sdma_disabled = sdma_env != nullptr && std::string(sdma_env) == "0";
+    if (!sdma_disabled) {
+      Notice("entry-count sweep regression needs HSA_ENABLE_SDMA=0; skipped under this run");
+    } else {
+      constexpr size_t kEntryBytes = 16;
+      constexpr uint32_t kEntryCounts[] = {31,  32,   33,   63,   64,   65,   255,  256,  257,
+                                           511, 512,  513,  1023, 1024, 1025, 2047, 2048, 2049};
+      for (uint32_t num_entries : kEntryCounts) {
+        Resources res;
+        std::vector<void*> a(num_entries), b(num_entries);
+        std::vector<size_t> entry_sizes(num_entries, kEntryBytes);
+        std::vector<hsa_agent_t> dst_agents(num_entries, c.gpu);
+        bool alloc_ok = true;
+        for (uint32_t e = 0; e < num_entries; ++e) {
+          a[e] = AllocDev(res, c, kEntryBytes);
+          b[e] = AllocDev(res, c, kEntryBytes);
+          if (!a[e] || !b[e]) alloc_ok = false;
+        }
+        if (!alloc_ok) return;
+
+        hsa_signal_t done;
+        ASSERT_TRUE(NewSignal(res, 1, &done)) << "num_entries=" << num_entries;
+        hsa_amd_memory_copy_op_t op = NewOp(HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP, done);
+        op.num_entries = static_cast<uint16_t>(num_entries);
+        op.src_list = a.data();
+        op.src_agent = c.gpu;
+        op.dst_list = b.data();
+        op.dst_agent_list = dst_agents.data();
+        op.size_list = entry_sizes.data();
+
+        std::vector<hsa_amd_memory_copy_op_t> sweep_ops = {op};
+        const std::string tag = "entry-count sweep num_entries=" + std::to_string(num_entries);
+        ASSERT_TRUE(RunBatch(res, sweep_ops, done, tag.c_str()))
+            << tag << ": completion signal was likely never decremented by the trailing barrier";
+      }
+    }
+  }
+
+  // Regression: a completion signal handle reused across submissions must not
+  // still report an earlier profiled copy's window for a later one.
+  {
+    ASSERT_EQ(HSA_STATUS_SUCCESS, hsa_amd_profiling_async_copy_enable(true));
+    Resources res;
+    constexpr size_t kSingleDispatchBytes = 1ull * 1024 * 1024;
+    constexpr size_t kMultiDispatchBytes = 64ull * 1024 * 1024;
+    hsa_signal_t done;
+    ASSERT_TRUE(NewSignal(res, 1, &done));
+
+    // First: single-dispatch, must report a real window.
+    void* a1 = AllocDev(res, c, kSingleDispatchBytes);
+    void* b1 = AllocDev(res, c, kSingleDispatchBytes);
+    if (!a1 || !b1) return;
+    hsa_amd_memory_copy_op_t op1 = NewOp(HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP, done);
+    op1.src = a1;
+    op1.src_agent = c.gpu;
+    op1.dst = b1;
+    op1.dst_agent = c.gpu;
+    op1.src_size = kSingleDispatchBytes;
+    op1.dst_size = kSingleDispatchBytes;
+    std::vector<hsa_amd_memory_copy_op_t> first_ops = {op1};
+    ASSERT_TRUE(RunBatch(res, first_ops, done, "signal reuse: first (single-dispatch) swap"));
+    hsa_amd_profiling_async_copy_time_t time1 = {0, 0};
+    ASSERT_EQ(HSA_STATUS_SUCCESS, hsa_amd_profiling_get_async_copy_time(done, &time1))
+        << "first swap must report a real profiling window";
+
+    // Reuse the same signal for a multi-dispatch swap, which must not report
+    // the first swap's window.
+    void* a2 = AllocDev(res, c, kMultiDispatchBytes / 2);
+    void* b2 = AllocDev(res, c, kMultiDispatchBytes / 2);
+    void* a3 = AllocDev(res, c, kMultiDispatchBytes / 2);
+    void* b3 = AllocDev(res, c, kMultiDispatchBytes / 2);
+    if (!a2 || !b2 || !a3 || !b3) return;
+    hsa_signal_store_relaxed(done, 2);
+    void* src_list[2] = {a2, a3};
+    void* dst_list[2] = {b2, b3};
+    hsa_agent_t dst_agents2[2] = {c.gpu, c.gpu};
+    size_t size_list2[2] = {kMultiDispatchBytes / 2, kMultiDispatchBytes / 2};
+    hsa_amd_memory_copy_op_t op2 = NewOp(HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP, done);
+    op2.num_entries = 2;
+    op2.src_list = src_list;
+    op2.src_agent = c.gpu;
+    op2.dst_list = dst_list;
+    op2.dst_agent_list = dst_agents2;
+    op2.size_list = size_list2;
+    const hsa_status_t st2 = Submit(res, &op2, 1);
+    ASSERT_EQ(HSA_STATUS_SUCCESS, st2);
+    ASSERT_TRUE(WaitDone(res, done, "signal reuse: second (multi-dispatch) swap"));
+    hsa_amd_profiling_async_copy_time_t time2 = {0, 0};
+    const hsa_status_t time2_status = hsa_amd_profiling_get_async_copy_time(done, &time2);
+    EXPECT_EQ(HSA_STATUS_ERROR, time2_status)
+        << "a signal reused for a multi-dispatch swap must not report the prior single-dispatch "
+           "swap's profiling window";
+
+    ASSERT_EQ(HSA_STATUS_SUCCESS, hsa_amd_profiling_async_copy_enable(false));
   }
 
   // An address that is not aligned for the SDMA swap packet is rejected before

@@ -241,7 +241,9 @@ platforms:
       # not exist here, so the test would only ever report itself skipped.
       - rocrtstFunc.Heap_Reservation
 
-  # FFM Simulator - only Core and Extended groups allowed
+  # FFM Simulator - only the groups named here are allowed. A suite that
+  # belongs to no group is skipped outright on this platform, so a suite meant
+  # to run here has to appear in groups: above and be named in allowed_groups.
   FFM_SIMULATOR:
     allowed_groups: [Core, Extended]
     blocked_tests:
@@ -255,7 +257,10 @@ platforms:
       - rocrtstFunc.TrapHandler_Generic
       # Reads host KFD sysfs directly; under FFM model mode (HSA_MODEL_TOPOLOGY)
       # that path is absent and the model exposes only DoorbellType 2 GPUs, so
-      # there is nothing deprecated to skip. DoorbellTypeValidation.* (pure
-      # logic) still runs on FFM.
+      # there is nothing deprecated to skip.
+      #
+      # DoorbellTypeValidation.* is pure logic and would be safe here, but it
+      # belongs to no group and so is skipped on this platform like any other
+      # ungrouped suite. Running it here means giving it a group entry.
       - rocrtstFunc.GpuDiscoveryDeprecatedDoorbellTest
 
