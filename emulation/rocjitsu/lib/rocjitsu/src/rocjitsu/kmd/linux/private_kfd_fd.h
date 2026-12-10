@@ -3,16 +3,33 @@
 
 #pragma once
 
+#include "rocjitsu/kmd/linux/libc_passthrough.h"
+
 #include <atomic>
 #include <mutex>
-#include <sys/syscall.h>
+#include <new>
+#include <pthread.h>
 #include <type_traits>
-#include <unistd.h>
 
 namespace rocjitsu {
 
+/// Native cancellation can bypass C++ destructors in a -fno-exceptions
+/// build. Mask it while a descriptor transaction owns locks or references.
+class DeferCancellation {
+public:
+  DeferCancellation() { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &saved_); }
+  DeferCancellation(const DeferCancellation &) = delete;
+  DeferCancellation &operator=(const DeferCancellation &) = delete;
+  ~DeferCancellation() { restore(); }
+
+  void restore() const { pthread_setcancelstate(saved_, nullptr); }
+
+private:
+  int saved_;
+};
+
 /// A driver-owned descriptor. A successful fixed dup disarms the actual
-/// owner even before VM publication, during deferred close or in an embedded VM.
+/// owner even before VM publication or during deferred close.
 class PrivateKfdFd {
 public:
   PrivateKfdFd() = default;
@@ -30,8 +47,12 @@ public:
 
   int get() const { return fd_.load(std::memory_order_acquire); }
 
+  // Ordinary closes and fixed dups can take this lock even before GPU use.
+  static void reset_lock_after_fork() { new (&mutex_) std::mutex(); }
+
   /// create and replace invoke only native descriptor operations under mutex_.
   template <typename F> int ensure(F &&create) {
+    DeferCancellation guard;
     std::lock_guard lock(mutex_);
     if (get() < 0) {
       const int fd = create();
@@ -91,12 +112,12 @@ private:
   }
 
   void reset() {
+    DeferCancellation guard;
     std::lock_guard lock(mutex_);
     if (const int fd = get(); fd >= 0) {
       *find(fd) = next_;
       fd_.store(-1, std::memory_order_release);
-      // Never re-enter the interposer or take a libc cancellation point.
-      ::syscall(SYS_close, fd);
+      host_close_fd(fd);
     }
   }
 };

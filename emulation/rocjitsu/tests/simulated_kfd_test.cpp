@@ -2927,9 +2927,19 @@ TEST_F(SimulatedKfdTest, GuestOpenSurvivesExecutionPrimaryOverwrite) {
       << "hidden-fd overwrite must not release GuestKfd's backend open";
   EXPECT_EQ(execution_driver->local_process_id(), process_id);
 
+  // Recovery can restore the host fd and still fail to rebuild the overlay.
+  // Neither a subsequent open nor discovery may accept that partial state.
+  {
+    rocjitsu::test::ScopedEnvironmentVariable invalid_root("ROCJITSU_RUNTIME_DIR", "/dev/null");
+    EXPECT_FALSE(guest.prepare_for_discovery());
+    EXPECT_GE(guest.fd(), 0);
+    EXPECT_EQ(guest.open(), -1);
+    EXPECT_EQ(guest.local_open_ref_count(), 1u);
+  }
   kfd_ioctl_get_version_args version{};
   EXPECT_EQ(guest.ioctl(AMDKFD_IOC_GET_VERSION, &version), 0)
       << "the surviving app open must keep the simulated process usable";
+  EXPECT_FALSE(guest.topology_path().empty());
 
   const int reopened_fd = guest.open();
   ASSERT_GE(reopened_fd, 0);

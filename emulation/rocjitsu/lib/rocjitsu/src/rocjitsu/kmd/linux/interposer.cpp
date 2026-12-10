@@ -105,6 +105,7 @@ RJ_DIAGNOSTIC_POP
 #include <utility>
 #include <vector>
 
+using rocjitsu::DeferCancellation;
 using rocjitsu::GuestKfd;
 using rocjitsu::LinuxKfd;
 using rocjitsu::RemoteDriver;
@@ -682,6 +683,8 @@ public:
     ctx.host_kfd_rdev_ = host_kfd;
     in_construction = false;
     rocjitsu::reset_host_mapping_lock_after_fork();
+    rocjitsu::PrivateKfdFd::reset_lock_after_fork();
+    PrivateDrmFd::reset_lock_after_fork();
     ctx.owner_pid_ = getpid();
   }
 
@@ -746,7 +749,8 @@ public:
   }
 
 #ifdef RJ_INTERPOSER_TEST_HOOKS
-  std::atomic<int> starting_kfd_fd_for_testing{-1};
+  void (*on_kfd_start_for_testing)(int, void *) = nullptr;
+  void *kfd_start_arg_for_testing = nullptr;
 
   bool waiting_for_local_vm_close_for_testing() const {
     return waiting_for_local_vm_close_.load(std::memory_order_acquire);
@@ -817,22 +821,22 @@ public:
         errno = ENODEV;
         return -1;
       }
-      const int backing = drv->open_app_backing();
-      if (backing < 0) {
+      if (!drv->open_local_process()) {
         return -1;
       }
       {
-        // Allocate and publish the application slot in the same scope. The
-        // synthetic backing stays with the VM or guest across replacements.
+        // A startup plugin can itself call dup2. Serialize only the backing
+        // lookup, kernel duplication and publication with fixed replacements.
         auto lifecycle = lock_fd_lifecycle();
-        fd = real().fcntl(backing, F_DUPFD_CLOEXEC, 0);
+        const int backing = drv->ensure_app_backing();
+        fd = backing >= 0 ? real().fcntl(backing, F_DUPFD_CLOEXEC, 0) : -1;
         if (fd >= 0) {
           displaced = publish_fd(fd, KfdBackend::Local);
         }
       }
       if (fd < 0) {
         const int error = errno;
-        drv->close(); // Undo only the reference taken by open_app_backing().
+        drv->close(); // Undo only the reference taken by open_local_process().
         errno = error;
         return -1;
       }
@@ -1164,16 +1168,6 @@ public:
     return !reserved || retain_backend(*reserved);
   }
 
-  /// Fixed targets can replace a private KFD fd while the VM is starting,
-  /// before the app descriptor is published. Serialize with that publication.
-  /// Kernel-selected destinations can never displace an open private fd.
-  std::unique_lock<std::mutex> lock_fixed_target(int target) {
-    if (target < 0) {
-      return {};
-    }
-    return std::unique_lock(init_mutex_);
-  }
-
   /// @brief Unpublish the connection on the last release under remote_mutex_.
   /// Each live KFD fd and DRM lease pins the connection. No application fd
   /// remains to close here, and a recycled number may already have a new owner.
@@ -1269,6 +1263,8 @@ public:
     PrivateDrmFd() = default;
     PrivateDrmFd(const PrivateDrmFd &) = delete;
     PrivateDrmFd &operator=(const PrivateDrmFd &) = delete;
+
+    static void reset_lock_after_fork() { new (&mutex_) std::mutex(); }
 
     static std::shared_ptr<PrivateDrmFd> duplicate(int source, bool require_readwrite = false) {
       auto result = std::make_shared<PrivateDrmFd>();
@@ -1518,29 +1514,70 @@ public:
   /// dup paths reserve their backend, which takes init_mutex_, BEFORE this scope.
   std::unique_lock<std::mutex> lock_fd_lifecycle() { return std::unique_lock(fd_lifecycle_mutex_); }
 
-  bool closing_socket(int fd) const { return closing_sockets_.contains(fd); }
-
-  void wait_for_socket_close(int fd, std::unique_lock<std::mutex> &lock) {
-    socket_closed_.wait(lock, [&] { return !closing_socket(fd); });
+  void wait_for_close(int fd, std::unique_lock<std::mutex> &lock) {
+    fd_closed_.wait(lock, [&] { return !closing_fds_.contains(fd); });
   }
 
-  // SO_LINGER can block long after Linux has detached the file from its
-  // slot. Serialize competing closes and fixed targets for just that number.
-  int close_socket(int fd, std::unique_lock<std::mutex> &lock) {
-    closing_sockets_.insert(fd);
-    struct Finish {
-      InterposerContext &ctx;
-      int fd;
-      ~Finish() {
-        const int error = errno;
-        auto lifecycle = ctx.lock_fd_lifecycle();
-        ctx.closing_sockets_.erase(fd);
-        ctx.socket_closed_.notify_all();
-        errno = error;
-      }
-    } finish{*this, fd};
+  struct PendingClose {
+    InterposerContext &ctx;
+    int fd;
+  };
+
+  // Allocation of a fresh fd proves that Linux has already detached the
+  // previous file. Its close may still be waiting on a flush or SO_LINGER.
+  // That close must neither block nor clear a later close of the same number.
+  void retire_close(int fd, const PendingClose *expected = nullptr) {
+    auto it = closing_fds_.find(fd);
+    if (it != closing_fds_.end() && (!expected || it->second == expected)) {
+      closing_fds_.erase(it);
+      fd_closed_.notify_all();
+    }
+  }
+
+  /// Serialize only competing closes and fixed replacements during the wait.
+  /// Native close is cancellable for close(), never for a dup's private pin.
+  int close_unlocked(int fd, std::unique_lock<std::mutex> &lock,
+                     const DeferCancellation *guard = nullptr,
+                     std::shared_ptr<LinuxKfd> driver = {}) {
+    PendingClose pending{*this, fd};
+    closing_fds_[fd] = &pending;
     lock.unlock();
-    return static_cast<int>(real().close(fd));
+    driver.reset(); // Unrelated VM teardown may be waiting for this snapshot.
+    const auto finish = +[](void *arg) {
+      const int error = errno;
+      auto &p = *static_cast<PendingClose *>(arg);
+      auto lifecycle = p.ctx.lock_fd_lifecycle();
+      p.ctx.retire_close(p.fd, &p);
+      errno = error;
+    };
+    int result;
+    pthread_cleanup_push(finish, &pending);
+    if (guard) {
+      guard->restore();
+    }
+    result = real().close(fd);
+    pthread_cleanup_pop(1);
+    return result;
+  }
+
+  /// Keep the displaced socket alive through publication so its final close
+  /// can linger without holding any fd lock. At EMFILE the native replacement
+  /// can still succeed, but may have to linger inside the transaction.
+  static int pin_socket_target(int source, int target) {
+    const int error = errno;
+    int type;
+    socklen_t size = sizeof(type);
+    int pin = -1;
+    if (real().getsockopt(target, SOL_SOCKET, SO_TYPE, &type, &size) == 0) {
+      pin = real().fcntl(target, F_DUPFD_CLOEXEC, 0);
+      if (pin >= 0 && pin == source) {
+        // Do not turn an invalid source into a valid alias of the target.
+        real().close(pin);
+        pin = -1;
+      }
+    }
+    errno = error;
+    return pin;
   }
 
   /// @brief What a final DRM-file release still owes, handed back to the caller.
@@ -1564,6 +1601,7 @@ public:
   /// carry stale tracking if the previous owner bypassed interposed close.
   [[nodiscard]] DisplacedFd publish_fd(int fd, std::optional<KfdBackend> backend, int source = -1,
                                        const DrmFileToken &drm = {}) {
+    retire_close(fd);
     untrack_sysfs(fd);
     duplicate_sync_file(source, fd);
     drop_gem_export(fd);
@@ -2455,7 +2493,7 @@ public:
     // entering engine->run(); catching it here fails the open with ENODEV instead
     // of relying on the engine thread's readiness backstop.
     if (!local_vm_->vm || !local_vm_->soc || !local_vm_->vm->driver() ||
-        local_vm_->vm->driver()->fd() < 0) {
+        local_vm_->vm->driver()->ensure_app_backing() < 0) {
       util::Logger::debug_print("rocjitsu: local VM did not acquire a KFD open");
       local_vm_.reset();
       return false;
@@ -3929,7 +3967,9 @@ public:
       }
 
 #ifdef RJ_INTERPOSER_TEST_HOOKS
-      starting_kfd_fd_for_testing.store(simulated_driver_alias()->fd());
+      if (on_kfd_start_for_testing) {
+        on_kfd_start_for_testing(simulated_driver_alias()->fd(), kfd_start_arg_for_testing);
+      }
 #endif
       // Start the engine and wait for component startup to SUCCEED before
       // publishing active_driver_. Publishing earlier would let a concurrent
@@ -4160,8 +4200,8 @@ private:
   std::atomic<uint32_t> imported_syncobj_generation_{0};
   /// See lock_fd_lifecycle() for the required lock order.
   std::mutex fd_lifecycle_mutex_;
-  std::unordered_set<int> closing_sockets_;
-  std::condition_variable socket_closed_;
+  std::unordered_map<int, const PendingClose *> closing_fds_;
+  std::condition_variable fd_closed_;
   std::mutex remote_mutex_;
   std::unordered_map<int, std::string> sysfs_fds_;
   std::unordered_map<int, DrmFileToken> drm_fds_;
@@ -4595,8 +4635,9 @@ RJ_INTERPOSER_EXPORT int rj_interposer_test_remote_mtype(uint64_t address) {
   return remote ? remote->query_mtype_for_testing(address) : -ENODEV;
 }
 
-RJ_INTERPOSER_EXPORT int rj_interposer_test_starting_kfd_fd() {
-  return InterposerContext::ctx.starting_kfd_fd_for_testing.load();
+RJ_INTERPOSER_EXPORT void rj_interposer_test_on_kfd_start(void (*fn)(int, void *), void *arg) {
+  InterposerContext::ctx.on_kfd_start_for_testing = fn;
+  InterposerContext::ctx.kfd_start_arg_for_testing = arg;
 }
 
 RJ_INTERPOSER_EXPORT int rj_interposer_test_local_ref_count() {
@@ -5065,6 +5106,10 @@ RJ_INTERPOSER_EXPORT int open(const char *path, int flags, ...) {
   }
 
   if (std::strcmp(path, "/dev/kfd") == 0) {
+    // Honor pending cancellation before taking either backend lock. Once
+    // published, the new descriptor must reach the caller.
+    pthread_testcancel();
+    DeferCancellation guard;
     if (auto fd = InterposerContext::ctx.get_or_create_remote()) {
       return *fd;
     }
@@ -5187,19 +5232,7 @@ RJ_INTERPOSER_EXPORT int openat64(int dirfd, const char *path, int flags, ...) {
   return openat(dirfd, path, flags, mode);
 }
 
-// A native cancellation unwinds past C++ destructors in -fno-exceptions
-// builds. Defer it until locks, per-slot waiters and backend references are
-// released. In particular, a condition wait must not make dup a cancellation point.
-class DeferCancellation {
-public:
-  DeferCancellation() { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &saved_); }
-  ~DeferCancellation() { pthread_setcancelstate(saved_, nullptr); }
-
-private:
-  int saved_;
-};
-
-static int close_owned_fd(int fd);
+static int close_owned_fd(int fd, const DeferCancellation &guard);
 
 RJ_INTERPOSER_EXPORT int close(int fd) {
   assert(InterposerContext::real().ready());
@@ -5213,7 +5246,7 @@ RJ_INTERPOSER_EXPORT int close(int fd) {
   int result;
   {
     DeferCancellation guard;
-    result = close_owned_fd(fd);
+    result = close_owned_fd(fd, guard);
   }
   // close is itself a cancellation point, even if a request arrived
   // while the native close was lingering or waiting for another closer.
@@ -5221,7 +5254,7 @@ RJ_INTERPOSER_EXPORT int close(int fd) {
   return result;
 }
 
-static int close_owned_fd(int fd) {
+static int close_owned_fd(int fd, const DeferCancellation &guard) {
   auto &ctx = InterposerContext::ctx;
   InterposerContext::DrmUntrackResult drm_close;
   std::optional<InterposerContext::KfdBackend> kfd_close;
@@ -5232,7 +5265,7 @@ static int close_owned_fd(int fd) {
     // which may wait for the last snapshot to complete VM destruction.
     std::shared_ptr<LinuxKfd> driver;
     auto lifecycle = ctx.lock_fd_lifecycle();
-    ctx.wait_for_socket_close(fd, lifecycle);
+    ctx.wait_for_close(fd, lifecycle);
     ctx.untrack_sysfs(fd);
     const bool exported = ctx.drop_gem_export(fd);
     if (ctx.close_sync_file(fd)) {
@@ -5243,9 +5276,7 @@ static int close_owned_fd(int fd) {
     if (!drm_close.tracked && !kfd_close && fd >= 0) {
       // A private slot can be minted concurrently with ordinary close. Check
       // for a live kernel file first, then consult the allocation registry.
-      struct stat st {};
-      const int stat_result = static_cast<int>(syscall(SYS_fstat, fd, &st));
-      if (stat_result < 0 && errno == EBADF) {
+      if (ctx.real().fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
         return -1;
       }
       driver = ctx.driver();
@@ -5255,12 +5286,11 @@ static int close_owned_fd(int fd) {
       }
       // A PRIME keeper uses a socket. Keep its kernel close paired with
       // drop_gem_export so a racing dup cannot lose the BO metadata.
-      if (!exported && stat_result == 0 && S_ISSOCK(st.st_mode)) {
-        return ctx.close_socket(fd, lifecycle);
+      if (!exported) {
+        return ctx.close_unlocked(fd, lifecycle, &guard, std::move(driver));
       }
     }
-    // Even an ordinary close can race a dup2 installing KFD at this number.
-    result = static_cast<int>(InterposerContext::real().close(fd));
+    result = ctx.real().close(fd);
     host_error = errno;
   }
   // NOTE: a GEM/dmabuf mapping is NOT torn down when a transient dmabuf EXPORT fd
@@ -5907,15 +5937,14 @@ template <typename Duplicate> int duplicate_fd(int source, int target, Duplicate
     int rc;
     int error;
     {
-      auto fixed_target = ctx.lock_fixed_target(target);
+      const bool fixed_target = target >= 0;
       auto lifecycle = ctx.lock_fd_lifecycle();
+      if (fixed_target) {
+        ctx.wait_for_close(target, lifecycle);
+      }
       // A close or replacement may have changed even an ordinary source into
       // KFD. Retry before touching the kernel or the target in either direction.
-      if (ctx.kfd_backend_of(source) != reserved || (fixed_target && ctx.closing_socket(target))) {
-        if (fixed_target) {
-          fixed_target.unlock();
-          ctx.wait_for_socket_close(target, lifecycle);
-        }
+      if (ctx.kfd_backend_of(source) != reserved) {
         lifecycle.unlock();
         if (reserved) {
           ctx.release_backend(*reserved);
@@ -5923,6 +5952,7 @@ template <typename Duplicate> int duplicate_fd(int source, int target, Duplicate
         continue;
       }
       drm_file = ctx.reserve_drm_file(source);
+      const int socket_pin = fixed_target ? ctx.pin_socket_target(source, target) : -1;
       rc = fixed_target
                ? InterposerContext::PrivateDrmFd::replace(
                      target, [&] { return rocjitsu::PrivateKfdFd::replace(target, invoke); })
@@ -5930,6 +5960,9 @@ template <typename Duplicate> int duplicate_fd(int source, int target, Duplicate
       error = errno;
       if (rc >= 0) {
         displaced = ctx.publish_fd(rc, reserved, source, drm_file);
+      }
+      if (socket_pin >= 0) {
+        ctx.close_unlocked(socket_pin, lifecycle);
       }
     }
     if (rc < 0) {

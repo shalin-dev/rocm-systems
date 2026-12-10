@@ -4187,6 +4187,8 @@ set(_rj_maintenance_interposer_cases
 set(_rj_hook_interposer_cases
     KfdOverwriteBalancesReferences
     PrivateKfdOverwriteDuringStartupPreservesRouting
+    LingeringCloseDoesNotPinLocalVm
+    Dup2WaitingForCloseDefersCancellation
     TimelineWaitAllowsThreadExitFromSignal
     LiveSvmDenialEndsOnHostVmaReplacement
     ${_rj_maintenance_interposer_cases}
@@ -4291,6 +4293,11 @@ if(NOT RJ_ENABLE_TSAN)
         KfdOverwriteRaceKeepsRoutingConsistent
         PrivateKfdOverwriteDuringStartupPreservesRouting
         CancelledClosePreservesDescriptorRouting
+        CancelledFirstOpenDoesNotStrandInitialization
+        LingeringReplacementAllowsIndependentKfdOpen
+        CancelledLingeringCloseReleasesItsSlot
+        Dup2WaitingForCloseDefersCancellation
+        LingeringCloseDoesNotPinLocalVm
     )
 endif()
 

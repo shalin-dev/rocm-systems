@@ -52,9 +52,11 @@ RJ_DIAGNOSTIC_POP
 #include <linux/memfd.h>
 #include <linux/sync_file.h>
 #include <memory>
+#include <netinet/in.h>
 #include <poll.h>
 #include <spawn.h>
 #include <string>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -1599,7 +1601,7 @@ TEST(InterposerDupTest, KfdOverwriteRaceKeepsRoutingConsistent) {
 
   auto identity = [](int fd) {
     struct stat st {};
-    EXPECT_EQ(syscall(SYS_fstat, fd, &st), 0);
+    EXPECT_EQ(fstatat(fd, "", &st, AT_EMPTY_PATH), 0);
     return std::pair{st.st_dev, st.st_ino};
   };
   const auto kfd_file = identity(kfd);
@@ -1652,11 +1654,19 @@ TEST(InterposerDupTest, KfdOpenAndDupPreserveRoutingOnExhaustion) {
   }
   std::sort(fds.begin(), fds.end());
   ASSERT_EQ(std::adjacent_find(fds.begin(), fds.end()), fds.end());
+  int sockets[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets), 0);
+  const int unused = dup(sockets[0]);
+  ASSERT_GE(unused, 0);
+  ASSERT_EQ(close(unused), 0);
+  // A temporary socket pin must not make an invalid source valid.
+  EXPECT_EQ(dup2(unused, sockets[0]), -1);
+  EXPECT_EQ(errno, EBADF);
   std::vector<int> fillers;
   {
     RestoreLimit restore{saved};
     auto limited = saved;
-    limited.rlim_cur = 32;
+    limited.rlim_cur = std::max(32, sockets[0] + 1); // Keep the fixed target in range.
     ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limited), 0);
     for (;;) {
       int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -1670,7 +1680,12 @@ TEST(InterposerDupTest, KfdOpenAndDupPreserveRoutingOnExhaustion) {
     EXPECT_EQ(errno, EMFILE);
     EXPECT_EQ(open_kfd(), -1);
     EXPECT_EQ(errno, EMFILE);
+    // Native fixed duplication needs no spare descriptor.
+    EXPECT_EQ(dup2(fds.front(), sockets[0]), sockets[0]);
   }
+  EXPECT_TRUE(kfd_version_ok(sockets[0]));
+  EXPECT_EQ(close(sockets[0]), 0);
+  EXPECT_EQ(close(sockets[1]), 0);
   for (int fd : fillers) {
     EXPECT_EQ(close(fd), 0);
   }
@@ -1715,33 +1730,242 @@ TEST(InterposerDupTest, CancelledClosePreservesDescriptorRouting) {
   EXPECT_EQ(close(kfd), 0);
 }
 
-TEST(InterposerDupTest, PrivateKfdOverwriteDuringStartupPreservesRouting) {
-  auto starting_fd =
-      reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "rj_interposer_test_starting_kfd_fd"));
-  ASSERT_NE(starting_fd, nullptr);
-  int ends[2];
-  ASSERT_EQ(pipe2(ends, O_NONBLOCK | O_CLOEXEC), 0);
-  std::atomic<bool> done{false};
-  int kfd = -1;
-  std::thread opener([&] {
-    kfd = open_kfd();
-    done.store(true);
-  });
-  // The hook exposes only the private number, before the driver is published.
-  while (!done.load() && starting_fd() < 0) {
+TEST(InterposerDupTest, CancelledFirstOpenDoesNotStrandInitialization) {
+  pthread_t worker;
+  ASSERT_EQ(pthread_create(
+                &worker, nullptr,
+                [](void *) -> void * {
+                  pthread_cancel(pthread_self());
+                  open_kfd();
+                  return nullptr;
+                },
+                nullptr),
+            0);
+  void *result = nullptr;
+  ASSERT_EQ(pthread_join(worker, &result), 0);
+  EXPECT_EQ(result, PTHREAD_CANCELED);
+  const int kfd = open_kfd();
+  ASSERT_GE(kfd, 0);
+  EXPECT_TRUE(kfd_version_ok(kfd));
+  EXPECT_EQ(close(kfd), 0);
+}
+
+namespace {
+
+// Keep the receive window full so Linux frees the sender's slot but its
+// final close waits for the peer. Closing the peer ends the wait early.
+struct LingeringSocket {
+  int sender = -1;
+  int peer = -1;
+  int watch = -1;
+
+  ~LingeringSocket() {
+    if (watch >= 0) {
+      close(watch);
+    }
+  }
+
+  void connect_and_fill() {
+    const int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ASSERT_GE(listener, 0);
+    const int size = 4096;
+    ASSERT_EQ(setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)), 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(addr);
+    ASSERT_EQ(bind(listener, reinterpret_cast<sockaddr *>(&addr), length), 0);
+    ASSERT_EQ(listen(listener, 1), 0);
+    ASSERT_EQ(getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &length), 0);
+    sender = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ASSERT_GE(sender, 0);
+    ASSERT_EQ(setsockopt(sender, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)), 0);
+    ASSERT_EQ(connect(sender, reinterpret_cast<sockaddr *>(&addr), length), 0);
+    peer = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    ASSERT_GE(peer, 0);
+    ASSERT_EQ(close(listener), 0);
+    const linger option{1, 10};
+    ASSERT_EQ(setsockopt(sender, SOL_SOCKET, SO_LINGER, &option, sizeof(option)), 0);
+    std::array<char, 4096> bytes{};
+    while (send(sender, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {
+    }
+    ASSERT_EQ(errno, EAGAIN);
+    watch = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    ASSERT_GE(watch, 0);
+    const std::string path = "/proc/self/fd/" + std::to_string(sender);
+    ASSERT_GE(inotify_add_watch(watch, path.c_str(), IN_CLOSE), 0);
+  }
+
+  // Linux sends IN_CLOSE before the socket release lingers. Polling the
+  // sender with fstat can take the last file reference and move the linger
+  // onto the observing thread.
+  bool detached() const {
+    pollfd ready{watch, POLLIN, 0};
+    inotify_event event{};
+    return poll(&ready, 1, 5000) == 1 && read(watch, &event, sizeof(event)) == sizeof(event) &&
+           (event.mask & IN_CLOSE);
+  }
+};
+
+} // namespace
+
+TEST(InterposerDupTest, LingeringReplacementAllowsIndependentKfdOpen) {
+  const int kfd = open_kfd();
+  ASSERT_GE(kfd, 0);
+  for (const bool cloexec : {false, true}) {
+    LingeringSocket sock;
+    ASSERT_NO_FATAL_FAILURE(sock.connect_and_fill());
+    std::atomic<bool> done{false};
+    std::thread replacer([&] {
+      const int result = cloexec ? dup3(kfd, sock.sender, O_CLOEXEC) : dup2(kfd, sock.sender);
+      EXPECT_EQ(result, sock.sender);
+      done.store(true);
+    });
+    EXPECT_TRUE(sock.detached());
+    const int other = open_kfd();
+    EXPECT_GE(other, 0);
+    EXPECT_EQ(close(other), 0);
+    EXPECT_TRUE(kfd_version_ok(sock.sender));
+    EXPECT_EQ(fcntl(sock.sender, F_GETFD), cloexec ? FD_CLOEXEC : 0);
+    EXPECT_FALSE(done.load());
+    EXPECT_EQ(close(sock.peer), 0);
+    replacer.join();
+    EXPECT_EQ(close(sock.sender), 0);
+  }
+  EXPECT_EQ(close(kfd), 0);
+}
+
+TEST(InterposerDupTest, CancelledLingeringCloseReleasesItsSlot) {
+  const int kfd = open_kfd();
+  ASSERT_GE(kfd, 0);
+  LingeringSocket sock;
+  ASSERT_NO_FATAL_FAILURE(sock.connect_and_fill());
+  pthread_t closer;
+  ASSERT_EQ(pthread_create(
+                &closer, nullptr,
+                [](void *arg) -> void * {
+                  close(*static_cast<int *>(arg));
+                  return nullptr;
+                },
+                &sock.sender),
+            0);
+  EXPECT_TRUE(sock.detached());
+  EXPECT_EQ(pthread_cancel(closer), 0);
+  void *result = nullptr;
+  // Cancellation must interrupt the blocked close without peer progress.
+  timespec deadline{};
+  clock_gettime(CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += 5;
+  const int joined = pthread_timedjoin_np(closer, &result, &deadline);
+  EXPECT_EQ(joined, 0);
+  EXPECT_EQ(close(sock.peer), 0);
+  if (joined != 0) {
+    EXPECT_EQ(pthread_join(closer, &result), 0);
+  }
+  EXPECT_EQ(result, PTHREAD_CANCELED);
+  ASSERT_EQ(dup2(kfd, sock.sender), sock.sender);
+  EXPECT_TRUE(kfd_version_ok(sock.sender));
+  EXPECT_EQ(close(sock.sender), 0);
+  EXPECT_EQ(close(kfd), 0);
+}
+
+TEST(InterposerDupTest, Dup2WaitingForCloseDefersCancellation) {
+  const auto refs =
+      reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "rj_interposer_test_local_ref_count"));
+  ASSERT_NE(refs, nullptr);
+  const int kfd = open_kfd();
+  ASSERT_GE(kfd, 0);
+  const int baseline = refs();
+  LingeringSocket sock;
+  ASSERT_NO_FATAL_FAILURE(sock.connect_and_fill());
+  std::jthread closer([&] { EXPECT_EQ(close(sock.sender), 0); });
+  EXPECT_TRUE(sock.detached());
+  struct Replacement {
+    int source, target;
+    std::atomic<int> result{-1};
+  } replacement{kfd, sock.sender};
+  pthread_t worker;
+  ASSERT_EQ(pthread_create(
+                &worker, nullptr,
+                [](void *arg) -> void * {
+                  auto &op = *static_cast<Replacement *>(arg);
+                  op.result.store(dup2(op.source, op.target));
+                  pthread_testcancel();
+                  return nullptr;
+                },
+                &replacement),
+            0);
+  // Observe the retain inside dup2 before cancelling the worker.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (refs() == baseline && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::yield();
   }
-  const int target = starting_fd();
-  EXPECT_EQ(close(target), 0); // Descriptor cleanup must leave the private slot live.
-  EXPECT_GE(fcntl(target, F_GETFD), 0);
-  const int result = dup2(ends[1], target);
-  opener.join();
+  EXPECT_EQ(refs(), baseline + 1);
+  EXPECT_EQ(pthread_cancel(worker), 0);
+  EXPECT_EQ(replacement.result.load(), -1);
+  EXPECT_EQ(close(sock.peer), 0);
+  closer.join();
+  void *result = nullptr;
+  ASSERT_EQ(pthread_join(worker, &result), 0);
+  EXPECT_EQ(result, PTHREAD_CANCELED);
+  ASSERT_EQ(replacement.result.load(), sock.sender);
+  EXPECT_TRUE(kfd_version_ok(sock.sender));
+  EXPECT_EQ(close(sock.sender), 0);
+  EXPECT_EQ(close(kfd), 0);
+}
+
+TEST(InterposerDupTest, LingeringCloseDoesNotPinLocalVm) {
+  const auto request_shutdown = reinterpret_cast<void (*)()>(
+      dlsym(RTLD_DEFAULT, "rj_interposer_test_request_local_shutdown"));
+  ASSERT_NE(request_shutdown, nullptr);
+  const int kfd = open_kfd();
+  ASSERT_GE(kfd, 0);
+  LingeringSocket sock;
+  ASSERT_NO_FATAL_FAILURE(sock.connect_and_fill());
+  std::atomic<bool> done{false};
+  std::thread closer([&] {
+    EXPECT_EQ(close(sock.sender), 0);
+    done.store(true);
+  });
+  EXPECT_TRUE(sock.detached());
+  request_shutdown();
+  EXPECT_EQ(close(kfd), 0);
+  EXPECT_FALSE(done.load());
+  EXPECT_EQ(close(sock.peer), 0);
+  closer.join();
+}
+
+TEST(InterposerDupTest, PrivateKfdOverwriteDuringStartupPreservesRouting) {
+  using StartupHook = void (*)(void (*)(int, void *), void *);
+  const auto on_start =
+      reinterpret_cast<StartupHook>(dlsym(RTLD_DEFAULT, "rj_interposer_test_on_kfd_start"));
+  ASSERT_NE(on_start, nullptr);
+  int ends[2];
+  ASSERT_EQ(pipe2(ends, O_NONBLOCK | O_CLOEXEC), 0);
+  struct Redirect {
+    int source;
+    int target = -1;
+  } redirect{ends[1]};
+  on_start(
+      [](int fd, void *arg) {
+        auto &r = *static_cast<Redirect *>(arg);
+        r.target = fd;
+        // A concurrent close must leave the unpublished private backing alone.
+        std::thread cleanup([&] { EXPECT_EQ(close(fd), 0); });
+        cleanup.join();
+        EXPECT_GE(fcntl(fd, F_GETFD), 0);
+        // A plugin initializer can redirect an fd on the initializing thread.
+        EXPECT_EQ(dup2(r.source, fd), fd);
+      },
+      &redirect);
+  const int kfd = open_kfd();
+  on_start(nullptr, nullptr);
+  const int target = redirect.target;
   ASSERT_GE(target, 0);
-  ASSERT_EQ(result, target);
   ASSERT_GE(kfd, 0);
   ASSERT_NE(kfd, target);
   struct stat backing {};
-  ASSERT_EQ(syscall(SYS_fstat, kfd, &backing), 0);
+  ASSERT_EQ(fstatat(kfd, "", &backing, AT_EMPTY_PATH), 0);
   EXPECT_FALSE(S_ISFIFO(backing.st_mode));
   EXPECT_TRUE(kfd_version_ok(kfd));
   // A live VM must still provide synthetic DRM before any KFD reopen.
@@ -1767,7 +1991,10 @@ TEST(InterposerDupTest, KfdOpenReplacesStaleDrmTracking) {
   const int slot = open_kfd();
   ASSERT_GE(slot, 0);
   ASSERT_EQ(dup2(drm, slot), slot);
-  ASSERT_EQ(syscall(SYS_close, slot), 0);
+  // libc closes the stream's underlying fd without entering our close hook.
+  FILE *drm_stream = fdopen(slot, "r");
+  ASSERT_NE(drm_stream, nullptr);
+  ASSERT_EQ(fclose(drm_stream), 0);
   const int reopened = open_kfd();
   ASSERT_EQ(reopened, slot);
   EXPECT_TRUE(kfd_version_ok(reopened));
@@ -1777,11 +2004,13 @@ TEST(InterposerDupTest, KfdOpenReplacesStaleDrmTracking) {
   const std::string path = "/dev/dri/renderD" + std::to_string(configured_drm_render_minor());
   const int stale = dup(keeper);
   ASSERT_GE(stale, 0);
-  ASSERT_EQ(syscall(SYS_close, stale), 0);
+  FILE *kfd_stream = fdopen(stale, "r");
+  ASSERT_NE(kfd_stream, nullptr);
+  ASSERT_EQ(fclose(kfd_stream), 0);
   const int render = open(path.c_str(), O_RDWR | O_CLOEXEC);
   ASSERT_EQ(render, stale);
   struct stat backing {};
-  ASSERT_EQ(syscall(SYS_fstat, render, &backing), 0);
+  ASSERT_EQ(fstatat(render, "", &backing, AT_EMPTY_PATH), 0);
   ASSERT_TRUE(S_ISREG(backing.st_mode));
   const int buffer = make_sized_memfd(4096);
   ASSERT_GE(buffer, 0);
@@ -7126,6 +7355,13 @@ void check_fresh_fork_backends(bool concurrent_mappings) {
   if (concurrent_mappings) {
     mappings = std::jthread([](std::stop_token stop) {
       while (!stop.stop_requested()) {
+        // Exercise both private fd registries before backend creation. The
+        // child must not inherit locks held by a vanished parent thread.
+        int ends[2];
+        ASSERT_EQ(pipe2(ends, O_CLOEXEC), 0);
+        EXPECT_EQ(dup2(ends[0], ends[1]), ends[1]);
+        EXPECT_EQ(close(ends[0]), 0);
+        EXPECT_EQ(close(ends[1]), 0);
         void *page =
             mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (page != MAP_FAILED) {

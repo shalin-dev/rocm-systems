@@ -557,7 +557,8 @@ void GuestKfd::TopologyOverlay::cleanup() {
 GuestKfd::GuestKfd(config::DbtGuestConfig config, LinuxKfd *execution_driver)
     : config_(std::move(config)), execution_driver_(execution_driver),
       overlay_(std::make_unique<TopologyOverlay>()),
-      owns_execution_driver_open_(execution_driver && execution_driver->fd() >= 0) {
+      owns_execution_driver_open_(execution_driver &&
+                                  execution_driver->local_open_ref_count() > 0) {
   libc_passthrough().resolve();
   // The guest overlay describes a single synthetic node with no XCD topology
   // behind it, so its XCC count is 1. (The argument is the XCC count, not a
@@ -579,32 +580,19 @@ bool GuestKfd::ensure_real_kfd_locked() {
     return true;
   }
   if (execution_driver_) {
-    int fd = execution_driver_->fd();
+    // Replacing the private descriptor does not drop the guest's process
+    // reference. Restore just the descriptor while that reference is live.
+    const int fd = owns_execution_driver_open_ ? execution_driver_->ensure_app_backing()
+                                               : execution_driver_->open();
     if (fd < 0) {
-      const bool already_owns_open = owns_execution_driver_open_;
-      fd = execution_driver_->open();
-      if (fd >= 0) {
-        if (already_owns_open) {
-          // Re-minting an overwritten simulator primary retains the existing
-          // process once. GuestKfd already pins that process for the lifetime
-          // of its app-facing opens, so balance the temporary retain and keep
-          // the original owned reference for final teardown.
-          execution_driver_->close();
-        } else {
-          owns_execution_driver_open_ = true;
-        }
-      }
-    }
-    if (fd < 0) {
-      errno = ENODEV;
       return false;
     }
+    owns_execution_driver_open_ = true;
     execution_connected_.store(true, std::memory_order_release);
     return true;
   }
-  int fd = real_kfd_fd_.ensure([] {
-    return static_cast<int>(::syscall(SYS_openat, AT_FDCWD, "/dev/kfd", O_RDWR | O_CLOEXEC, 0));
-  });
+  int fd = real_kfd_fd_.ensure(
+      [] { return libc_passthrough().openat(AT_FDCWD, "/dev/kfd", O_RDWR | O_CLOEXEC); });
   if (fd < 0) {
     return false;
   }
@@ -616,7 +604,7 @@ bool GuestKfd::ensure_real_kfd_locked() {
 }
 
 bool GuestKfd::ensure_ready() {
-  if (ready_.load(std::memory_order_acquire) && host_fd() >= 0) {
+  if (host_fd() >= 0 && ready_.load(std::memory_order_acquire)) {
     return true;
   }
 
@@ -625,9 +613,12 @@ bool GuestKfd::ensure_ready() {
 }
 
 bool GuestKfd::ensure_ready_locked() {
-  if (ready_.load(std::memory_order_acquire) && host_fd() >= 0) {
+  if (host_fd() >= 0 && ready_.load(std::memory_order_acquire)) {
     return true;
   }
+  // Recovery publishes a host fd before it can validate and rebuild discovery.
+  // Keep the fast path closed until the entire overlay is usable again.
+  ready_.store(false, std::memory_order_release);
   if (!config_.enabled || !config_.guest_device.present) {
     errno = EINVAL;
     return false;
@@ -668,74 +659,33 @@ bool GuestKfd::ensure_ready_locked() {
 
 bool GuestKfd::prepare_for_discovery() { return ensure_ready(); }
 
-bool GuestKfd::ensure_app_fd_locked() {
-  return app_fd_.ensure([] { return memfd_create("rocjitsu_guest_kfd", MFD_CLOEXEC); }) >= 0;
+int GuestKfd::ensure_app_backing() {
+  return app_fd_.ensure([] { return memfd_create("rocjitsu_guest_kfd", MFD_CLOEXEC); });
 }
 
-int GuestKfd::open() { return open_impl(/*duplicate_backing=*/true); }
-
-int GuestKfd::open_app_backing() { return open_impl(/*duplicate_backing=*/false); }
-
-int GuestKfd::open_impl(bool duplicate_backing) {
+bool GuestKfd::open_local_process() {
   std::lock_guard lock(mutex_);
   if (!ensure_ready_locked()) {
-    return -1;
-  }
-
-  bool opened_execution_driver = false;
-  if (execution_driver_ && !owns_execution_driver_open_) {
-    const int execution_fd = execution_driver_->open();
-    if (execution_fd < 0) {
-      return -1;
-    }
-    execution_connected_.store(true, std::memory_order_release);
-    owns_execution_driver_open_ = true;
-    opened_execution_driver = true;
-  }
-
-  const int kfd_fd = host_fd();
-  if (kfd_fd < 0) {
-    if (opened_execution_driver) {
-      execution_driver_->close();
-      owns_execution_driver_open_ = false;
-    }
-    errno = ENODEV;
-    return -1;
-  }
-
-  // Applications receive a DISTINCT descriptor per open, duplicated from a
-  // synthetic memfd -- never from the real /dev/kfd. Two properties matter and both
-  // are load-bearing:
-  //
-  //   * Synthetic. A real duplicate would let a forked child -- whose calls the
-  //     interposer passes straight to libc under the fork-then-exec contract --
-  //     operate real hardware through the inherited fd, and dup2() it without
-  //     FD_CLOEXEC to carry that authority across exec. A memfd dup is inert.
-  //   * Distinct. Real KFD returns a fresh descriptor per open, and callers close
-  //     them independently; handing the same number to concurrent openers would let
-  //     one thread's close() invalidate another's live fd.
-  //
-  // The real fd stays in real_kfd_fd_, private to this object, and every forwarded
-  // operation uses it from there.
-  if (!ensure_app_fd_locked()) {
-    if (opened_execution_driver) {
-      execution_driver_->close();
-      owns_execution_driver_open_ = false;
-    }
-    return -1;
-  }
-  const int backing = app_fd_.get();
-  const int app_fd =
-      duplicate_backing ? libc_passthrough().fcntl(backing, F_DUPFD_CLOEXEC, 0) : backing;
-  if (app_fd < 0) {
-    if (opened_execution_driver) {
-      execution_driver_->close();
-      owns_execution_driver_open_ = false;
-    }
-    return -1;
+    return false;
   }
   ++open_refs_;
-  return app_fd;
+  return true;
+}
+
+int GuestKfd::open() {
+  if (!open_local_process()) {
+    return -1;
+  }
+  // Each caller gets a distinct inert descriptor. Even a child that bypasses
+  // interposition must never inherit hardware access through an application fd.
+  const int backing = ensure_app_backing();
+  const int fd = backing >= 0 ? libc_passthrough().fcntl(backing, F_DUPFD_CLOEXEC, 0) : -1;
+  if (fd < 0) {
+    const int error = errno;
+    close();
+    errno = error;
+  }
+  return fd;
 }
 
 bool GuestKfd::retain_local_open() {
@@ -956,29 +906,10 @@ int GuestKfd::forward_wait_events_bounded(unsigned long request, void *arg) {
   }
   auto *wait_args = static_cast<kfd_ioctl_wait_events_args *>(arg);
 
-  // Each slice re-loads the hidden descriptor and re-checks its identity rather than
-  // holding a private duplicate across the wait.
-  //
-  // A duplicate looks like the obvious answer -- a native blocking ioctl holds its file
-  // description for the whole call, and slicing reopens a window between slices. It is
-  // the wrong answer here, because the duplicate would be an ordinary numeric fd that
-  // the interposer does not track. A dup2 onto its number would redirect a later slice
-  // unnoticed, and, worse, OWNING that number means the RAII close at the end of the
-  // wait would close whatever now sits there -- the application's own descriptor.
-  // Detecting the swap does not help: detection does not relinquish numeric ownership.
-  // Holding an uncoordinated descriptor across an indefinite wait trades a slice that
-  // fails ENODEV for closing a file we do not own, which is strictly worse.
-  //
-  // So: own nothing. Re-load per slice, confirm the number is still the device we
-  // opened before issuing at it, and let the wait end if it is not. That leaves the
-  // load/use split every other forwarded path here already has, and no new ownership.
-  // Closing it for real needs a descriptor-lifecycle protocol this driver does not have
-  // yet: a private fd that the interposer REGISTERS, and that the dup2/dup3 transaction
-  // relocates before it mutates the fd table, rather than one validated after the fact.
-  // That is a change to the interposer/LinuxKfd boundary and belongs in its own review.
-  //
-  // Zero-timeout requests come through here too: "non-blocking" removes the wait, not
-  // the load/use race, and wait_events_poll_loop issues them unsliced anyway.
+  // A fixed dup disarms the registered host descriptor. It does not move
+  // the connection to a new slot. Reload and check its identity on every
+  // slice, including a zero-timeout poll. A replacement can still race the
+  // check and the ioctl, but the wait owns no fd to close on its way out.
   return wait_events_poll_loop(*wait_args, hw_closing_, [&] {
     const int slice_fd = host_fd();
     if (slice_fd < 0 || !fd_is_expected_kfd(slice_fd)) {
