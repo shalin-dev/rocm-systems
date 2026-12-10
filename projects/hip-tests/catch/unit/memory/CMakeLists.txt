@@ -276,6 +276,20 @@ hip_add_exe_to_target(NAME MemoryTest2
   TEST_SRC ${TEST_SRC}
   TEST_TARGET_NAME build_tests COMMON_SHARED_SRC ${COMMON_SHARED_SRC})
 
+if(HIP_PLATFORM MATCHES "amd" AND UNIX)
+  # Helper spawned by Unit_hipMemGetInfo_ConsistentAcrossConcurrentInit (ROCM-35934). Separate
+  # process because it re-execs itself once per concurrent reader.
+  set_source_files_properties(hipMemGetInfo_ConcurrentInit_Exe.cc PROPERTIES LANGUAGE HIP)
+  add_executable(hipMemGetInfoConcurrentInit EXCLUDE_FROM_ALL hipMemGetInfo_ConcurrentInit_Exe.cc)
+  set_target_properties(hipMemGetInfoConcurrentInit PROPERTIES LINKER_LANGUAGE HIP)
+  add_dependencies(MemoryTest2 hipMemGetInfoConcurrentInit)
+  if(TARGET hipMemGetInfo)  # STANDALONE_TESTS per-file target
+    add_dependencies(hipMemGetInfo hipMemGetInfoConcurrentInit)
+  endif()
+  set_property(GLOBAL APPEND PROPERTY G_INSTALL_EXE_TARGETS hipMemGetInfoConcurrentInit)
+  target_link_libraries(hipMemGetInfoConcurrentInit hip::host hip::device)
+endif()
+
 if(HIP_PLATFORM MATCHES "amd")
   set(TEST_SRC
   inlineVar.cc
