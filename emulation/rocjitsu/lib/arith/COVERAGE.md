@@ -58,9 +58,10 @@ operations: FP16/FP32 `MIN_NUM`, `MAX_NUM`, `MIN3_NUM`, `MAX3_NUM`, `MED3_NUM`, 
 `PK_MIN_NUM/MAX_NUM/MINIMUM/MAXIMUM_F16` (34).
 `DIV_SCALE_F32/F64` and `FMA_DX9_ZERO_F32` have no FP-status output and are excluded from these
 denominators. FP16/FP32 `FRACT`, `TRUNC`, `CEIL`, `RNDNE`, `FLOOR` and `FREXP_MANT` are math
-mnemonics, counted below. RDNA1 and RDNA2 have no rows here, but the same ordinary FP32 and FP16
-arithmetic, `FRACT`, packed FP16 and DX9-zero (`MUL_LEGACY_F32`) instructions accept
-`bit_exact_strict_with_fp_status` with default controls.
+mnemonics, counted below. Conversions and `PACK_B32_F16` are outside these counts; see
+[RDNA conversion and pack status](#rdna-conversion-and-pack-status). RDNA1 and RDNA2 have no rows
+here, but the same ordinary FP32 and FP16 arithmetic, `FRACT`, packed FP16 and DX9-zero
+(`MUL_LEGACY_F32`) instructions accept `bit_exact_strict_with_fp_status` with default controls.
 
 These entry points report in `bit_exact_strict_with_fp_status`, which requires status
 storage when any lane is active. Selecting `bit_exact_strict` therefore drops their flags.
@@ -73,13 +74,14 @@ SQRT, EXP, LOG, SIN, COS, TRUNC, CEIL, RNDNE, FLOOR, FRACT and FREXP_MANT, plus 
 TRIG_PREOP_F64.
 
 FP64 ADD/MUL/FMA, TRUNC/CEIL/RNDNE/FLOOR, FRACT, FREXP_MANT and FREXP_EXP, the FP16/FP32 FRACT
-forms, the FP16/FP32/FP64 and normalized/packed/byte conversions, PACK_B32_F16 and VINTERP accept
-`bit_exact_strict` on RDNA3 and RDNA4 since the gfx1100 and gfx1201 captures match their single
-numeric model (and non-DPP `_gfx950` `CVT_PK_RTZ_F16_F32` additionally accepts
+forms and VINTERP accept `bit_exact_strict` on RDNA3 and RDNA4 since the gfx1100 and gfx1201
+captures match their single numeric model. The RDNA FP16/FP32/FP64 and normalized/packed/byte
+conversions and PACK_B32_F16 also accept `bit_exact_strict`; their status contract is described
+below. Non-DPP `_gfx950` `CVT_PK_RTZ_F16_F32` additionally accepts
 `bit_exact_strict_with_fp_status`, leaving `TRAPSTS` unchanged, while `_gfx942` packed RTZ still
-rejects `bit_exact_strict_with_fp_status`). The gfx1250 (`_gfx1250`) and older/RDNA (`_gfx10`)
-entry points of the shared conversion, PACK and FP64 kernels stay loose-only until their captures
-are reviewed per instruction. The exceptions are the `_gfx10` FP64 FRACT, FREXP_MANT and
+rejects `bit_exact_strict_with_fp_status`. The gfx1250 (`_gfx1250`) entry points of the shared
+conversion, PACK and FP64 kernels, and the RDNA1/2 (`_gfx10`) FP64 arithmetic entry points, stay
+loose-only until their captures are reviewed per instruction. The exceptions are the `_gfx10` FP64 FRACT, FREXP_MANT and
 FREXP_EXP_I32 entries (both wave sizes). Loose FRACT and FREXP_MANT use the `_gfx908` model and
 every bit-exact mode the RDNA3 entry; FREXP_EXP uses the RDNA model in every mode. In
 `bit_exact_strict_with_fp_status` all three therefore require status storage when any lane is
@@ -313,6 +315,48 @@ with `IEEE = 1`; `0x1f0` with `IEEE = 0` follows the same `DX10_CLAMP` gate pend
 `0x1f0` capture); `MODE.DX10_CLAMP == 0` (`RJ_ARITH_FP_DX10_CLAMP_OFF`) accumulates `INVALID`
 (signaling NaNs, or any NaN with `CLAMP`) and `INPUT_DENORM` (unflushed finite subnormal pairs,
 suppressed when paired with `±Inf` or `NaN`).
+
+## RDNA integer-to-float conversions and mixed FMA controls
+
+On gfx1010, gfx1036 and gfx1100, I/U32 to FP32 can raise INEXACT. I/U16
+to FP16 can raise INEXACT and OVERFLOW. Both widths suppress all causes when
+DX10_CLAMP is set, CLAMP is encoded, or the encoded OMOD is nonzero. The numeric
+path still uses the effective OMOD. The decoded bridge selects the destination
+rounding field. The new RDNA1–3.5 reporting exports accumulate these causes in
+`bit_exact_strict_with_fp_status`.
+The gfx10 integer-to-half SDWA form retains its separate qualification gate.
+
+The gfx1010/gfx1036 mixed FMA bridge selects input denormal mode separately for
+each FP16 or FP32 operand. A half destination selects the FP16 output denormal
+and rounding fields. A word destination selects the FP32 fields.
+
+## RDNA conversion and pack status
+
+These rules cover the unsuffixed RDNA3 exports, which RDNA3.5 also calls, the `_gfx12` RDNA4
+exports and the `_gfx10` RDNA1/2 exports. Explicit `bit_exact_strict_with_fp_status` needs
+status storage when EXEC is nonempty. Before gfx12, causes require
+DX10_CLAMP_OFF; conversions also suppress them for an encoded OMOD.
+
+- F16/F32 and F32/F64 conversions report INVALID for a signaling NaN and INPUT_DENORM for an
+  unflushed subnormal. Narrowing adds OVERFLOW, UNDERFLOW and INEXACT. CLAMP suppresses these
+  causes, and RDNA4 OMOD keeps only OVERFLOW of the rounding causes.
+- FP16, FP32 and FP64 truncation to integers reports INVALID for NaN or out-of-range inputs
+  and INPUT_DENORM. CLAMP without OMOD adds INEXACT for a discarded fraction, including the
+  GFX10 SDWA encodings whose CLAMP/OMOD the decoder forwards (gfx1010, MODE 0xf0).
+- Unary NORM_I16/U16_F16, PACK_B32_F16 and the RDNA4 FP8/BF8 PK/SR narrowing report INVALID
+  and INPUT_DENORM. CLAMP suppresses the unary normalization and PACK_B32_F16 causes on every
+  target; a nonzero OMOD suppresses the unary normalization causes only before gfx12. PACK
+  CLAMP also clamps each half to [0,1].
+- I32/U32 to FP64, FLOOR/NEAREST I32_F32, packed normalized conversions, PK_RTZ_F16_F32,
+  PK_I16/U16_F32 and PK_U8_F32 accept explicit reporting and leave status unchanged.
+
+The `_gfx10` F32/I16/U16-to-F16 SDWA forms with an effective OMOD return UNSUPPORTED_SEMANTICS
+in explicit `bit_exact_strict` and `bit_exact_strict_with_fp_status`; their rounding/OMOD order
+is not modeled (gfx1010/gfx1030 saturate U16 65535 before `div:2`). Unscaled SDWA and Loose are
+unchanged.
+The RDNA1/2 PK_U8_F32 DPP extension stays loose-only. The `_gfx1250` conversion and PACK exports
+keep their previous qualification and do not report RDNA4 causes.
+Replay against gfx1100 does not qualify RDNA3.5 natively.
 
 ## Scalar floating point
 

@@ -2378,7 +2378,7 @@ TEST(ExecutionPluginTest, SdwaPackedF16ClampTreatsEachHalfIndependently) {
   }
 }
 
-TEST(ExecutionPluginTest, SdwaPackedConversionClampsBothHalvesBeforePlacement) {
+TEST(ExecutionPluginTest, SdwaPackedConversionPreservesRtzBitsWithClampBeforePlacement) {
   constexpr uint32_t kSrc0 = 2;
   constexpr uint32_t kSrc1 = 3;
   constexpr uint32_t kDst = 5;
@@ -2386,24 +2386,23 @@ TEST(ExecutionPluginTest, SdwaPackedConversionClampsBothHalvesBeforePlacement) {
   struct Case {
     float src0;
     float src1;
-    uint32_t unclamped;
-    uint32_t clamped;
+    uint32_t packed;
   };
   constexpr std::array cases{
-      Case{2.0f, -0.5f, 0xB8004000u, 0x00003C00u},
-      Case{-0.5f, 2.0f, 0x4000B800u, 0x3C000000u},
-      Case{2.0f, 0.5f, 0x38004000u, 0x38003C00u},
-      Case{0.5f, 2.0f, 0x40003800u, 0x3C003800u},
+      Case{2.0f, -0.5f, 0xB8004000u},
+      Case{-0.5f, 2.0f, 0x4000B800u},
+      Case{2.0f, 0.5f, 0x38004000u},
+      Case{0.5f, 2.0f, 0x40003800u},
   };
   for (const auto &[arch, arch_name] : {std::pair{rocjitsu::IsaFamily::Rdna1, "rdna1"},
                                         std::pair{rocjitsu::IsaFamily::Rdna2, "rdna2"}}) {
     SCOPED_TRACE(arch_name);
-    PluginFixture fixture;
-    ASSERT_NO_FATAL_FAILURE(
-        fixture.initialize(/*num_wf_slots=*/1, arch_name, /*wavefront_size=*/32));
+    // The preserved RTZ bits are the exact GFX10 result; Loose keeps the legacy clamp.
+    Wave32PluginFixture fixture(arch);
+    ASSERT_NE(fixture.cu, nullptr);
     OrderingPlugin *plugin = fixture.attach_ordering_plugin();
-    amdgpu::ComputeUnitCore *cu = fixture.cu();
-    amdgpu::Wavefront *wave = cu->dispatch_wf(0, 0, /*sgprs=*/104, /*vgprs=*/256);
+    amdgpu::ComputeUnitCore *cu = fixture.cu.get();
+    amdgpu::Wavefront *wave = cu->dispatch_wf(0, 0, /*sgprs=*/104, /*vgprs=*/256, 32);
     ASSERT_NE(wave, nullptr);
     wave->set_mode_raw(0xF0u);
     const uint32_t base = wave->vgpr_alloc().base;
@@ -2422,8 +2421,8 @@ TEST(ExecutionPluginTest, SdwaPackedConversionClampsBothHalvesBeforePlacement) {
         std::unique_ptr<Instruction> instruction(decode_valid(*decoder, words.data()));
         ASSERT_NE(instruction, nullptr);
         for (const Case &test_case : cases) {
-          SCOPED_TRACE(test_case.unclamped);
-          const uint32_t result = clamp ? test_case.clamped : test_case.unclamped;
+          SCOPED_TRACE(test_case.packed);
+          const uint32_t result = test_case.packed;
           const uint32_t expected = selection == amdgpu::sdwa::DWORD ? result
                                     : selection == amdgpu::sdwa::WORD_0
                                         ? 0xBEEF0000u | (result & 0xFFFFu)

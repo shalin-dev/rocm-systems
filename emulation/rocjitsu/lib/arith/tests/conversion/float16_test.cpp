@@ -26,10 +26,79 @@ enum class Conversion16 {
   HalfToFloat
 };
 
+// gfx1010/1036/1100: encoded scaling suppresses both causes even when
+// IEEE mode disables the numerical scaling. Only the final active lane overflows.
+TEST(ConversionCvtF16U16, RdnaEncodedOmodAndDx10Gate) {
+  for (auto call : {rj_arith_v_cvt_f16_u16_w64_gfx10, rj_arith_v_cvt_f16_u16_w64}) {
+    uint32_t input[64]{}, output[64]{};
+    const uint32_t *a = input;
+    uint32_t *d = output;
+    input[63] = 0xffff;
+    for (uint64_t cpu : supported_cpu_levels()) {
+      for (uint64_t semantics : {RJ_ARITH_SEMANTICS_BIT_EXACT_STRICT,
+                                 RJ_ARITH_SEMANTICS_BIT_EXACT_STRICT_WITH_FP_STATUS}) {
+        for (bool dx10_off : {true, false}) {
+          for (bool omod : {true, false}) {
+            uint32_t status = 0x40;
+            const uint64_t flags = cpu | semantics | RJ_ARITH_FP_IEEE_MODE |
+                                   (dx10_off ? RJ_ARITH_FP_DX10_CLAMP_OFF : 0);
+            ASSERT_EQ(
+                call(flags, uint64_t{1} << 63, omod ? RJ_ARITH_ALU_OMOD_2 : 0, &d, &a, &status),
+                RJ_ARITH_SUCCESS);
+            EXPECT_EQ(output[63], 0x7c00u);
+            EXPECT_EQ(status,
+                      0x40u | (semantics != RJ_ARITH_SEMANTICS_BIT_EXACT_STRICT && dx10_off && !omod
+                                   ? 0x28u
+                                   : 0u));
+          }
+        }
+      }
+      output[63] = 0x1234;
+      EXPECT_EQ(call(cpu | RJ_ARITH_SEMANTICS_BIT_EXACT_STRICT_WITH_FP_STATUS |
+                         RJ_ARITH_FP_DX10_CLAMP_OFF,
+                     uint64_t{1} << 63, 0, &d, &a, nullptr),
+                RJ_ARITH_ERROR_INVALID_FLAGS);
+      EXPECT_EQ(output[63], 0x1234u);
+    }
+  }
+}
+
+TEST(ConversionCvtF16F32, Gfx12DistinguishesConversionAndScaleOverflow) {
+  uint32_t input[32]{}, output[32]{};
+  const uint32_t *source = input;
+  uint32_t *dest = output;
+  for (auto cpu : supported_cpu_levels()) {
+    {
+      const uint64_t semantics = RJ_ARITH_SEMANTICS_BIT_EXACT_STRICT_WITH_FP_STATUS;
+      const auto flags = cpu | semantics | RJ_ARITH_FP_ROUND_ZERO;
+      struct Sample {
+        uint32_t raw, mode, result, causes;
+      };
+      const Sample samples[] = {
+          {0x47800000, 0, 0x7bff, RJ_ARITH_EXCEPTION_OVERFLOW | RJ_ARITH_EXCEPTION_INEXACT},
+          {0x47800000, RJ_ARITH_ALU_OMOD_HALF, 0x77ff, RJ_ARITH_EXCEPTION_OVERFLOW},
+          {0x47000000, RJ_ARITH_ALU_OMOD_2, 0x7bff, RJ_ARITH_EXCEPTION_OVERFLOW},
+          {1, RJ_ARITH_ALU_OMOD_2, 0, RJ_ARITH_EXCEPTION_INPUT_DENORM},
+      };
+      for (const auto &sample : samples) {
+        input[31] = sample.raw;
+        output[31] = 0xa5a50000;
+        uint32_t status = 0x40;
+        ASSERT_EQ(
+            rj_arith_v_cvt_f16_f32_w32_gfx12(flags, 1u << 31, sample.mode, &dest, &source, &status),
+            RJ_ARITH_SUCCESS);
+        EXPECT_EQ(output[31], 0xa5a50000u | sample.result);
+        EXPECT_EQ(status, 0x40u | sample.causes);
+      }
+    }
+  }
+}
+
 // Check FP16 conversion results, modifiers, and aliasing for the supplied entry point.
 // Exact is false for entry points that stay loose-only until their captures are reviewed.
 template <int Lanes, bool Gfx12, bool Cdna = false, bool Exact = true, typename Call>
-void check_float16(Call call, Conversion16 operation) {
+void check_float16(Call call, Conversion16 operation, bool reports = false,
+                   bool gfx10_sdwa = false) {
   int op = int(operation);
   auto input = conversion_inputs<Lanes>(op == 4 ? 32 : 16);
   if (op == 4) {
@@ -52,7 +121,9 @@ void check_float16(Call call, Conversion16 operation) {
         }
         int shift = mode & RJ_ARITH_ALU_HIGH_A ? 16 : 0;
         uint16_t half = uint16_t(raw >> shift);
-        if (op == 5 && (half & 0x7fff) > 0x7c00 && (flags & RJ_ARITH_FP_DX10_CLAMP_OFF)) {
+        if (!Gfx12 && (flags & RJ_ARITH_FP_DX10_CLAMP_OFF) &&
+            ((op == 5 && (half & 0x7fff) > 0x7c00) ||
+             (op == 4 && (raw & 0x7fffffff) > 0x7f800000))) {
           mode &= ~RJ_ARITH_ALU_CLAMP;
         }
         if (op == 5 && (flags & RJ_ARITH_FP_FLUSH_INPUT_DENORMALS) && (half & 0x7fff) < 0x400) {
@@ -100,16 +171,17 @@ void check_float16(Call call, Conversion16 operation) {
       },
       modifiers, Exact,
       RJ_ARITH_FP_IEEE_MODE | RJ_ARITH_FP_FLUSH_INPUT_DENORMALS |
-          RJ_ARITH_FP_FLUSH_OUTPUT_DENORMALS | (op == 5 && !Gfx12 ? RJ_ARITH_FP_DX10_CLAMP_OFF : 0),
-      (Cdna && (op < 2 || op == 4)) || (!Gfx12 && op == 5) ? RJ_ARITH_CVT_SDWA : 0,
-      /*status_free=*/true,
-      /*status_noop_exact=*/false, /*reports_status=*/Gfx12 && Exact && (op == 0 || op == 1));
+          RJ_ARITH_FP_FLUSH_OUTPUT_DENORMALS |
+          ((reports || (op == 5 && !Gfx12)) ? RJ_ARITH_FP_DX10_CLAMP_OFF : 0),
+      (Cdna && (op < 2 || op == 4)) || (!Gfx12 && op == 5) || gfx10_sdwa ? RJ_ARITH_CVT_SDWA : 0,
+      /*status_free=*/true, /*status_noop_exact=*/false,
+      /*reports_status=*/reports || (Gfx12 && Exact && (op == 0 || op == 1)));
 }
 } // namespace
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF16I16W32Gfx11, Arithmetic) {
-  check_float16<32, false>(rj_arith_v_cvt_f16_i16_w32, Conversion16::SignedToHalf);
+  check_float16<32, false>(rj_arith_v_cvt_f16_i16_w32, Conversion16::SignedToHalf, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
@@ -119,7 +191,7 @@ TEST(ConversionCvtF16I16W32Gfx12, Arithmetic) {
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF16U16W32Gfx11, Arithmetic) {
-  check_float16<32, false>(rj_arith_v_cvt_f16_u16_w32, Conversion16::UnsignedToHalf);
+  check_float16<32, false>(rj_arith_v_cvt_f16_u16_w32, Conversion16::UnsignedToHalf, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
@@ -129,47 +201,47 @@ TEST(ConversionCvtF16U16W32Gfx12, Arithmetic) {
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtI16F16W32Gfx11, Arithmetic) {
-  check_float16<32, false>(rj_arith_v_cvt_i16_f16_w32, Conversion16::HalfToSigned);
+  check_float16<32, false>(rj_arith_v_cvt_i16_f16_w32, Conversion16::HalfToSigned, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtI16F16W32Gfx12, Arithmetic) {
-  check_float16<32, true>(rj_arith_v_cvt_i16_f16_w32_gfx12, Conversion16::HalfToSigned);
+  check_float16<32, true>(rj_arith_v_cvt_i16_f16_w32_gfx12, Conversion16::HalfToSigned, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtU16F16W32Gfx11, Arithmetic) {
-  check_float16<32, false>(rj_arith_v_cvt_u16_f16_w32, Conversion16::HalfToUnsigned);
+  check_float16<32, false>(rj_arith_v_cvt_u16_f16_w32, Conversion16::HalfToUnsigned, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtU16F16W32Gfx12, Arithmetic) {
-  check_float16<32, true>(rj_arith_v_cvt_u16_f16_w32_gfx12, Conversion16::HalfToUnsigned);
+  check_float16<32, true>(rj_arith_v_cvt_u16_f16_w32_gfx12, Conversion16::HalfToUnsigned, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF16F32W32Gfx11, Arithmetic) {
-  check_float16<32, false>(rj_arith_v_cvt_f16_f32_w32, Conversion16::FloatToHalf);
+  check_float16<32, false>(rj_arith_v_cvt_f16_f32_w32, Conversion16::FloatToHalf, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF16F32W32Gfx12, Arithmetic) {
-  check_float16<32, true>(rj_arith_v_cvt_f16_f32_w32_gfx12, Conversion16::FloatToHalf);
+  check_float16<32, true>(rj_arith_v_cvt_f16_f32_w32_gfx12, Conversion16::FloatToHalf, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF32F16W32Gfx11, Arithmetic) {
-  check_float16<32, false>(rj_arith_v_cvt_f32_f16_w32, Conversion16::HalfToFloat);
+  check_float16<32, false>(rj_arith_v_cvt_f32_f16_w32, Conversion16::HalfToFloat, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF32F16W32Gfx12, Arithmetic) {
-  check_float16<32, true>(rj_arith_v_cvt_f32_f16_w32_gfx12, Conversion16::HalfToFloat);
+  check_float16<32, true>(rj_arith_v_cvt_f32_f16_w32_gfx12, Conversion16::HalfToFloat, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF16I16W64Gfx11, Arithmetic) {
-  check_float16<64, false>(rj_arith_v_cvt_f16_i16_w64, Conversion16::SignedToHalf);
+  check_float16<64, false>(rj_arith_v_cvt_f16_i16_w64, Conversion16::SignedToHalf, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
@@ -179,7 +251,7 @@ TEST(ConversionCvtF16I16W64Gfx12, Arithmetic) {
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF16U16W64Gfx11, Arithmetic) {
-  check_float16<64, false>(rj_arith_v_cvt_f16_u16_w64, Conversion16::UnsignedToHalf);
+  check_float16<64, false>(rj_arith_v_cvt_f16_u16_w64, Conversion16::UnsignedToHalf, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
@@ -189,42 +261,42 @@ TEST(ConversionCvtF16U16W64Gfx12, Arithmetic) {
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtI16F16W64Gfx11, Arithmetic) {
-  check_float16<64, false>(rj_arith_v_cvt_i16_f16_w64, Conversion16::HalfToSigned);
+  check_float16<64, false>(rj_arith_v_cvt_i16_f16_w64, Conversion16::HalfToSigned, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtI16F16W64Gfx12, Arithmetic) {
-  check_float16<64, true>(rj_arith_v_cvt_i16_f16_w64_gfx12, Conversion16::HalfToSigned);
+  check_float16<64, true>(rj_arith_v_cvt_i16_f16_w64_gfx12, Conversion16::HalfToSigned, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtU16F16W64Gfx11, Arithmetic) {
-  check_float16<64, false>(rj_arith_v_cvt_u16_f16_w64, Conversion16::HalfToUnsigned);
+  check_float16<64, false>(rj_arith_v_cvt_u16_f16_w64, Conversion16::HalfToUnsigned, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtU16F16W64Gfx12, Arithmetic) {
-  check_float16<64, true>(rj_arith_v_cvt_u16_f16_w64_gfx12, Conversion16::HalfToUnsigned);
+  check_float16<64, true>(rj_arith_v_cvt_u16_f16_w64_gfx12, Conversion16::HalfToUnsigned, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF16F32W64Gfx11, Arithmetic) {
-  check_float16<64, false>(rj_arith_v_cvt_f16_f32_w64, Conversion16::FloatToHalf);
+  check_float16<64, false>(rj_arith_v_cvt_f16_f32_w64, Conversion16::FloatToHalf, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF16F32W64Gfx12, Arithmetic) {
-  check_float16<64, true>(rj_arith_v_cvt_f16_f32_w64_gfx12, Conversion16::FloatToHalf);
+  check_float16<64, true>(rj_arith_v_cvt_f16_f32_w64_gfx12, Conversion16::FloatToHalf, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF32F16W64Gfx11, Arithmetic) {
-  check_float16<64, false>(rj_arith_v_cvt_f32_f16_w64, Conversion16::HalfToFloat);
+  check_float16<64, false>(rj_arith_v_cvt_f32_f16_w64, Conversion16::HalfToFloat, true);
 }
 
 // Check FP16 conversion results, modifiers, and aliasing.
 TEST(ConversionCvtF32F16W64Gfx12, Arithmetic) {
-  check_float16<64, true>(rj_arith_v_cvt_f32_f16_w64_gfx12, Conversion16::HalfToFloat);
+  check_float16<64, true>(rj_arith_v_cvt_f32_f16_w64_gfx12, Conversion16::HalfToFloat, true);
 }
 
 TEST(ConversionCvtF16I16W32Gfx942, Arithmetic) {
@@ -531,52 +603,110 @@ TEST(ConversionCvtF32F16W64Gfx950, Arithmetic) {
 
 // gfx10/gfx115x/gfx908/gfx90a share the RDNA3/gfx942 models via loose-only _gfx10 wrappers.
 TEST(ConversionCvtF16I16W32Gfx10, Arithmetic) {
-  check_float16<32, false, true, false>(rj_arith_v_cvt_f16_i16_w32_gfx10,
-                                        Conversion16::SignedToHalf);
+  check_float16<32, false, true, true>(rj_arith_v_cvt_f16_i16_w32_gfx10, Conversion16::SignedToHalf,
+                                       true);
 }
 TEST(ConversionCvtF16I16W64Gfx10, Arithmetic) {
-  check_float16<64, false, true, false>(rj_arith_v_cvt_f16_i16_w64_gfx10,
-                                        Conversion16::SignedToHalf);
+  check_float16<64, false, true, true>(rj_arith_v_cvt_f16_i16_w64_gfx10, Conversion16::SignedToHalf,
+                                       true);
 }
 TEST(ConversionCvtF16U16W32Gfx10, Arithmetic) {
-  check_float16<32, false, true, false>(rj_arith_v_cvt_f16_u16_w32_gfx10,
-                                        Conversion16::UnsignedToHalf);
+  check_float16<32, false, true, true>(rj_arith_v_cvt_f16_u16_w32_gfx10,
+                                       Conversion16::UnsignedToHalf, true);
 }
 TEST(ConversionCvtF16U16W64Gfx10, Arithmetic) {
-  check_float16<64, false, true, false>(rj_arith_v_cvt_f16_u16_w64_gfx10,
-                                        Conversion16::UnsignedToHalf);
+  check_float16<64, false, true, true>(rj_arith_v_cvt_f16_u16_w64_gfx10,
+                                       Conversion16::UnsignedToHalf, true);
 }
 TEST(ConversionCvtI16F16W32Gfx10, Arithmetic) {
-  check_float16<32, false, true, false>(rj_arith_v_cvt_i16_f16_w32_gfx10,
-                                        Conversion16::HalfToSigned);
+  check_float16<32, false, false, true>(rj_arith_v_cvt_i16_f16_w32_gfx10,
+                                        Conversion16::HalfToSigned, true);
 }
 TEST(ConversionCvtI16F16W64Gfx10, Arithmetic) {
-  check_float16<64, false, true, false>(rj_arith_v_cvt_i16_f16_w64_gfx10,
-                                        Conversion16::HalfToSigned);
+  check_float16<64, false, false, true>(rj_arith_v_cvt_i16_f16_w64_gfx10,
+                                        Conversion16::HalfToSigned, true);
 }
 TEST(ConversionCvtU16F16W32Gfx10, Arithmetic) {
-  check_float16<32, false, true, false>(rj_arith_v_cvt_u16_f16_w32_gfx10,
-                                        Conversion16::HalfToUnsigned);
+  check_float16<32, false, false, true>(rj_arith_v_cvt_u16_f16_w32_gfx10,
+                                        Conversion16::HalfToUnsigned, true);
 }
 TEST(ConversionCvtU16F16W64Gfx10, Arithmetic) {
-  check_float16<64, false, true, false>(rj_arith_v_cvt_u16_f16_w64_gfx10,
-                                        Conversion16::HalfToUnsigned);
+  check_float16<64, false, false, true>(rj_arith_v_cvt_u16_f16_w64_gfx10,
+                                        Conversion16::HalfToUnsigned, true);
 }
 TEST(ConversionCvtF16F32W32Gfx10, Arithmetic) {
-  check_float16<32, false, true, false>(rj_arith_v_cvt_f16_f32_w32_gfx10,
-                                        Conversion16::FloatToHalf);
+  check_float16<32, false, false, true>(rj_arith_v_cvt_f16_f32_w32_gfx10, Conversion16::FloatToHalf,
+                                        true, true);
 }
 TEST(ConversionCvtF16F32W64Gfx10, Arithmetic) {
-  check_float16<64, false, true, false>(rj_arith_v_cvt_f16_f32_w64_gfx10,
-                                        Conversion16::FloatToHalf);
+  check_float16<64, false, false, true>(rj_arith_v_cvt_f16_f32_w64_gfx10, Conversion16::FloatToHalf,
+                                        true, true);
 }
+// Scaled GFX10 SDWA narrowing (F32, U16 and I16 sources) stays out of explicit strict modes
+// until its rounding/OMOD order is qualified; unscaled SDWA and Loose keep their results.
+TEST(ConversionCvtF16F32Gfx10, StrictRejectsScaledSdwaNarrowing) {
+  using namespace rocjitsu::arith::test;
+  using W32 =
+      int (*)(uint64_t, uint32_t, uint64_t, uint32_t *const *, const uint32_t *const *, uint32_t *);
+  using W64 =
+      int (*)(uint64_t, uint64_t, uint64_t, uint32_t *const *, const uint32_t *const *, uint32_t *);
+  struct Case {
+    W32 w32;
+    W64 w64;
+    uint32_t source, unscaled, scaled;
+  };
+  const Case cases[] = {
+      {rj_arith_v_cvt_f16_f32_w32_gfx10, rj_arith_v_cvt_f16_f32_w64_gfx10, 0x3f800000U, 0x3c00U,
+       0x4000U},
+      {rj_arith_v_cvt_f16_u16_w32_gfx10, rj_arith_v_cvt_f16_u16_w64_gfx10, 0x00000001U, 0x3c00U,
+       0x4000U},
+      {rj_arith_v_cvt_f16_i16_w32_gfx10, rj_arith_v_cvt_f16_i16_w64_gfx10, 0x0000ffffU, 0xbc00U,
+       0xc000U},
+  };
+  for (const Case &c : cases) {
+    for (uint64_t cpu : supported_cpu_levels()) {
+      for (uint64_t semantics : {RJ_ARITH_SEMANTICS_LOOSE, RJ_ARITH_SEMANTICS_BIT_EXACT_STRICT,
+                                 RJ_ARITH_SEMANTICS_BIT_EXACT_STRICT_WITH_FP_STATUS}) {
+        const bool strict = semantics == RJ_ARITH_SEMANTICS_BIT_EXACT_STRICT ||
+                            semantics == RJ_ARITH_SEMANTICS_BIT_EXACT_STRICT_WITH_FP_STATUS;
+        for (uint64_t ieee : {uint64_t(0), uint64_t(RJ_ARITH_FP_IEEE_MODE)}) {
+          for (uint64_t omod : {uint64_t(0), uint64_t(RJ_ARITH_ALU_OMOD_2)}) {
+            const uint64_t flags = cpu | semantics | ieee | RJ_ARITH_FP_FLUSH_OUTPUT_DENORMALS;
+            const uint64_t mode = RJ_ARITH_CVT_SDWA | omod;
+            const bool scaled = omod && !ieee;
+            SCOPED_TRACE(::testing::Message() << std::hex << c.source << '/' << cpu << '/'
+                                              << semantics << '/' << ieee << '/' << omod);
+            uint32_t source[64], result32[64], result64[64];
+            for (int lane = 0; lane < 64; ++lane) {
+              source[lane] = c.source;
+              result32[lane] = result64[lane] = 0xdeadbeefU;
+            }
+            const uint32_t *a = source;
+            uint32_t *d32 = result32, *d64 = result64;
+            uint32_t status32 = 0x40, status64 = 0x40;
+            const int expected =
+                strict && scaled ? RJ_ARITH_ERROR_UNSUPPORTED_SEMANTICS : RJ_ARITH_SUCCESS;
+            EXPECT_EQ(c.w32(flags, 1, mode, &d32, &a, &status32), expected);
+            EXPECT_EQ(c.w64(flags, 1ULL << 63, mode, &d64, &a, &status64), expected);
+            EXPECT_EQ(status32, 0x40u);
+            EXPECT_EQ(status64, 0x40u);
+            const uint32_t half = expected ? 0xbeefU : scaled ? c.scaled : c.unscaled;
+            EXPECT_EQ(result32[0] & 0xffffU, half);
+            EXPECT_EQ(result64[63] & 0xffffU, half);
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST(ConversionCvtF32F16W32Gfx10, Arithmetic) {
-  check_float16<32, false, false, false>(rj_arith_v_cvt_f32_f16_w32_gfx10,
-                                         Conversion16::HalfToFloat);
+  check_float16<32, false, false, true>(rj_arith_v_cvt_f32_f16_w32_gfx10, Conversion16::HalfToFloat,
+                                        true);
 }
 TEST(ConversionCvtF32F16W64Gfx10, Arithmetic) {
-  check_float16<64, false, false, false>(rj_arith_v_cvt_f32_f16_w64_gfx10,
-                                         Conversion16::HalfToFloat);
+  check_float16<64, false, false, true>(rj_arith_v_cvt_f32_f16_w64_gfx10, Conversion16::HalfToFloat,
+                                        true);
 }
 
 // MI300X (2026-11-24) captures: low-half 16-bit results zero-extend bit[31:16], HIGH_D preserves
