@@ -1128,9 +1128,11 @@ class VirtualGPU : public device::VirtualDevice {
   //! Write an AQL packet to the ring buffer with metadata prefetch.
   //! Selects MOVDIR64B only for device-memory queues with CPU support;
   //! otherwise uses the legacy NT-store path.
+  //! Brackets the serialized publish, so a reservation's packets must arrive in slot order and
+  //! this must be the last ring store for the slot.
   template <typename AqlPacket>
-  void writePacketToRingBuffer(AqlPacket* aql_loc, AqlPacket* packet,
-                               uint16_t header, uint16_t rest, uint64_t slot_index);
+  void writePacketToRingBuffer(const AqlSlotReservation& reservation, uint64_t index,
+                               AqlPacket* packet, uint16_t header, uint16_t rest);
 
   //! Ring the queue doorbell via direct UC store or ROCr signal.
   void ringQueueDoorbell(uint64_t index);

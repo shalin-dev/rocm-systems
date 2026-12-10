@@ -2359,8 +2359,16 @@ std::string VirtualGPU::AnalyzeAqlQueueBody() const {
 //   AQL body NT → metadata direct writes → sfence(body→hdr) → metadata headers →
 //   sfence → AQL header → sfence → doorbell
 template <typename AqlPacket>
-void VirtualGPU::writePacketToRingBuffer(AqlPacket* aql_loc, AqlPacket* packet,
-                                         uint16_t header, uint16_t rest, uint64_t slot_index) {
+void VirtualGPU::writePacketToRingBuffer(const AqlSlotReservation& reservation, uint64_t index,
+                                         AqlPacket* packet, uint16_t header, uint16_t rest) {
+  const uint64_t slot_index = index & (gpu_queue_->size - 1);
+  auto* aql_loc = &reinterpret_cast<AqlPacket*>(gpu_queue_->base_address)[slot_index];
+  const uint64_t position = index - reservation.start_slot;
+
+  if (position == 0) {
+    SerializeAqlPublishBegin(reservation);
+  }
+
   if (use_movdir64b_) {
     metadata_preloader_.SetMetadata(packet, header, slot_index, true, device_mem_ring_buf_,
                                     rest, aql_loc);
@@ -2372,6 +2380,10 @@ void VirtualGPU::writePacketToRingBuffer(AqlPacket* aql_loc, AqlPacket* packet,
                                     rest, aql_loc);
     amd::nontemporalStoreFence();
     packet_store_release(reinterpret_cast<uint32_t*>(aql_loc), header, rest);
+  }
+
+  if (position + 1 == reservation.packet_count) {
+    SerializeAqlPublishEnd(reservation);
   }
 }
 
@@ -2524,11 +2536,7 @@ bool VirtualGPU::dispatchGenericAqlPacket(AqlPacket* packet, uint16_t header, ui
   }
 
   TrackQueueProgress(*packet, index);
-
-  AqlPacket* aql_loc = &((AqlPacket*)(gpu_queue_->base_address))[index & queueMask];
-  SerializeAqlPublishBegin(reservation);
-  writePacketToRingBuffer(aql_loc, packet, header, rest, index & queueMask);
-  SerializeAqlPublishEnd(reservation);
+  writePacketToRingBuffer(reservation, index, packet, header, rest);
 
   if (IsLogEnabled(amd::LOG_DETAIL_DEBUG, amd::LOG_AQL)) {
     if constexpr (std::is_same_v<AqlPacket, hsa_amd_ext_kernel_dispatch_packet_t>) {
@@ -3347,9 +3355,6 @@ void VirtualGPU::WaitCompleteSignal(hsa_signal_t signal) {
 // ================================================================================================
 void VirtualGPU::dispatchBarrierPacket(uint16_t packetHeader, bool skipSignal,
                                        hsa_signal_t signal, bool depSignalsSet, bool skipTs) {
-  const uint32_t queueSize = gpu_queue_->size;
-  const uint32_t queueMask = queueSize - 1;
-
   if (!skipSignal && !depSignalsSet) {
     // Make sure the wait is issued before queue index reservation
     auto wait_signals = Barriers().WaitingSignal();
@@ -3396,12 +3401,7 @@ void VirtualGPU::dispatchBarrierPacket(uint16_t packetHeader, bool skipSignal,
     setFenceDirty(false);
   }
 
-  hsa_barrier_and_packet_t* aql_loc =
-      &(reinterpret_cast<hsa_barrier_and_packet_t*>(gpu_queue_->base_address))[index & queueMask];
-
-  SerializeAqlPublishBegin(reservation);
-  writePacketToRingBuffer(aql_loc, &barrier_packet_, packetHeader, uint16_t{0}, index & queueMask);
-  SerializeAqlPublishEnd(reservation);
+  writePacketToRingBuffer(reservation, index, &barrier_packet_, packetHeader, uint16_t{0});
   ringQueueDoorbell(index);
   if (IsLogEnabled(amd::LOG_DETAIL_DEBUG, amd::LOG_AQL)) {
     logAqlBarrierPacket(roc_device_, gpu_queue_, packetHeader, &barrier_packet_, index, priority_);
@@ -3453,8 +3453,6 @@ void VirtualGPU::dispatchBarrierValuePacket(uint16_t packetHeader, bool resolveD
                                             hsa_signal_value_t mask, hsa_signal_condition32_t cond,
                                             bool skipTs, hsa_signal_t completionSignal) {
   uint16_t rest = HSA_AMD_PACKET_TYPE_BARRIER_VALUE;
-  const uint32_t queueSize = gpu_queue_->size;
-  const uint32_t queueMask = queueSize - 1;
 
   barrier_value_packet_.signal = signal;
   barrier_value_packet_.value = value;
@@ -3504,11 +3502,7 @@ void VirtualGPU::dispatchBarrierValuePacket(uint16_t packetHeader, bool resolveD
 
   TrackQueueProgress(barrier_value_packet_, index, external_signal);
 
-  hsa_amd_barrier_value_packet_t* aql_loc = &(reinterpret_cast<hsa_amd_barrier_value_packet_t*>(
-      gpu_queue_->base_address))[index & queueMask];
-  SerializeAqlPublishBegin(reservation);
-  writePacketToRingBuffer(aql_loc, &barrier_value_packet_, packetHeader, rest, index & queueMask);
-  SerializeAqlPublishEnd(reservation);
+  writePacketToRingBuffer(reservation, index, &barrier_value_packet_, packetHeader, rest);
   ringQueueDoorbell(index);
 
   if (IsLogEnabled(amd::LOG_DETAIL_DEBUG, amd::LOG_AQL)) {
@@ -6722,27 +6716,17 @@ ProfilingSignal* VirtualGPU::dispatchSplitEndMarker() {
   nop_packet.completion_signal = nop_signal->PacketHandle(BarrierTimestamps());
   TrackQueueProgress(nop_packet.completion_signal, nop_index);
 
-  const uint32_t queue_mask = gpu_queue_->size - 1;
   metadata_preloader_.SetCompletionEventId(waits_resolved->event_id_);
-  SerializeAqlPublishBegin(reservation);
   if (waits_on_barrier_and) {
     wait_and_packet.completion_signal = wait_completion;
-    auto* wait_slot = &reinterpret_cast<hsa_barrier_and_packet_t*>(
-        gpu_queue_->base_address)[wait_index & queue_mask];
-    writePacketToRingBuffer(wait_slot, &wait_and_packet, wait_header, uint16_t{0},
-                            wait_index & queue_mask);
+    writePacketToRingBuffer(reservation, wait_index, &wait_and_packet, wait_header, uint16_t{0});
   } else {
     wait_value_packet.completion_signal = wait_completion;
-    auto* wait_slot = &reinterpret_cast<hsa_amd_barrier_value_packet_t*>(
-        gpu_queue_->base_address)[wait_index & queue_mask];
-    writePacketToRingBuffer(wait_slot, &wait_value_packet, wait_header,
-                            uint16_t{HSA_AMD_PACKET_TYPE_BARRIER_VALUE}, wait_index & queue_mask);
+    writePacketToRingBuffer(reservation, wait_index, &wait_value_packet, wait_header,
+                            uint16_t{HSA_AMD_PACKET_TYPE_BARRIER_VALUE});
   }
   metadata_preloader_.SetCompletionEventId(nop_signal->event_id_);
-  auto* nop_slot =
-      &reinterpret_cast<hsa_barrier_and_packet_t*>(gpu_queue_->base_address)[nop_index & queue_mask];
-  writePacketToRingBuffer(nop_slot, &nop_packet, nop_header, uint16_t{0}, nop_index & queue_mask);
-  SerializeAqlPublishEnd(reservation);
+  writePacketToRingBuffer(reservation, nop_index, &nop_packet, nop_header, uint16_t{0});
   ringQueueDoorbell(nop_index);
 
   if (IsLogEnabled(amd::LOG_DETAIL_DEBUG, amd::LOG_AQL)) {
