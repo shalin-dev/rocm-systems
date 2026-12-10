@@ -2358,6 +2358,9 @@ std::string VirtualGPU::AnalyzeAqlQueueBody() const {
 // Legacy + system memory (3 sfences):
 //   AQL body NT → metadata direct writes → sfence(body→hdr) → metadata headers →
 //   sfence → AQL header → sfence → doorbell
+//
+// DEBUG_CLR_SERIALIZE_AQL_PUBLISH keeps these counts: on a device-memory ring it fences the
+// header before releasing the next producer, and ringQueueDoorbell then skips its own.
 template <typename AqlPacket>
 void VirtualGPU::writePacketToRingBuffer(const AqlSlotReservation& reservation, uint64_t index,
                                          AqlPacket* packet, uint16_t header, uint16_t rest) {
@@ -2390,7 +2393,10 @@ void VirtualGPU::writePacketToRingBuffer(const AqlSlotReservation& reservation, 
 // ================================================================================================
 void VirtualGPU::ringQueueDoorbell(uint64_t index) {
   if (doorbell_ptr_) {
-    amd::ringDoorbell(doorbell_ptr_, index, use_movdir64b_);
+    // MOVDIR64B closes the WC buffer itself; a serialized publish already fenced the header.
+    amd::ringDoorbell(doorbell_ptr_, index,
+                      use_movdir64b_ ||
+                          (serialize_aql_publish_ != nullptr && device_mem_ring_buf_));
   } else {
     Hsa::signal_store_screlease(gpu_queue_->doorbell_signal, index);
   }
