@@ -216,13 +216,14 @@ def test_AllGatherGinSdma4GiBTotalHangGuard(request):
     assert rc == 0, "AllGather 4 GiB-total data check failed (nonzero exit)"
 
 
-# Default-threshold tier crossover (compiled 32 KiB/rank): 16 KiB/rank -> LSA,
-# 64 KiB/rank -> SDMA. Does not force threshold=0 so the compiled default applies.
+# Default-threshold tier selection: 16 KiB/rank -> LSA, 32 MiB/rank -> SDMA, on every
+# architecture (the compiled crossover is 32 KiB/rank, 16 MiB/rank on gfx950). Does not
+# force threshold=0 so the compiled default applies.
 @_ag_skip
 def test_AllGatherGinSdmaTierCrossover(request):
     cases = [
-        (AG_NP * 16 * 1024, "LSA"),   # 16 KiB/rank <= 32 KiB default
-        (AG_NP * 64 * 1024, "SDMA"),  # 64 KiB/rank > 32 KiB default
+        (AG_NP * 16 * 1024, "LSA"),          # 16 KiB/rank <= every crossover
+        (AG_NP * 32 * 1024 * 1024, "SDMA"),  # 32 MiB/rank > every crossover
     ]
     for total, expect_tier in cases:
         rc, out = _run_ag_gin_sdma(

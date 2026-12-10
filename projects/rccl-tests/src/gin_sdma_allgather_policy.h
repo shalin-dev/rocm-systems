@@ -65,12 +65,11 @@ GIN_SDMA_AG_HD inline bool chunkUsesLsaTier(size_t chunkBytes_, size_t sdmaThres
   return chunkBytes_ <= sdmaThreshold;
 }
 
-// Compiled default AllGather LSA<->SDMA crossover (bytes per rank). 32 KiB is the
-// measured crossover on 8x MI355X (gfx950): LSA-direct xGMI stores win at/below
-// it (plateau ~6.3 GB/s), Anvil-SDMA copy engines win above it (scale to
-// ~390 GB/s). Used when neither the per-collective nor the global env override
-// is set. Decoupled from the backend gin.put inline threshold
-// (NCCL_GIN_ANVIL_SDMA_THRESHOLD / ctx->sdmaThreshold), which stays global.
+// Compiled default AllGather LSA<->SDMA crossover (bytes per rank) for architectures
+// without a measured one in kAllGatherSdmaThresholdByArch. Used when neither the
+// per-collective nor the global env override is set. Decoupled from the backend
+// gin.put inline threshold (NCCL_GIN_ANVIL_SDMA_THRESHOLD / ctx->sdmaThreshold),
+// which stays global.
 static constexpr size_t kAllGatherSdmaThresholdDefault = 32768;
 
 // Env knobs of the AllGather and Gather -D 3 paths.
@@ -118,8 +117,8 @@ static constexpr size_t kAllGatherCtasUnset = (size_t)-1;
 // evaluates (chunkUsesLsaTier), so the CTA choice tracks the actual tier even when
 // NCCL_GIN_ANVIL_SDMA_THRESHOLD[_ALLGATHER] moves the crossover:
 //   * LSA-direct tier (chunk <= threshold): a grid-stride all-peers store that
-//     scales with threads; ~16 CTAs peaks on 8x MI355X (128 KiB 448% of 1-CTA;
-//     tiny sizes are latency-bound and CTA-indifferent).
+//     scales with threads; kAllGatherCtasLsa, or the architecture's ladder
+//     (allGatherLsaCtaLadder), which grows the grid with the chunk.
 //   * GIN-put / Anvil-SDMA tier (chunk > threshold): peers are partitioned across
 //     CTAs (peer p -> CTA p % gridDim.x); only the receiving CTA waits on its
 //     signal. Four CTAs give one put slot per peer on 8-rank MI355X; extra CTAs
@@ -136,12 +135,14 @@ GIN_SDMA_AG_HD inline int allGatherMaxCtas() {
 }
 
 // Size of the barrier/lsaBarrier/signal pools the AllGather kernel launches with:
-// max(-V/deviceCtaCount, the size-adaptive ladder's peak). This is BOTH the pool
-// allocated in AllGatherGetDevCommRequirements AND the ceiling that allGatherCtas()
-// clamps any launched grid to, so the "grid <= pool" invariant lives in one place.
-GIN_SDMA_AG_HD inline int allGatherPoolCtas(int deviceCtaCount) {
-  const int maxTier = allGatherMaxCtas();
-  return (deviceCtaCount > maxTier) ? deviceCtaCount : maxTier;
+// max(-V/deviceCtaCount, the size-adaptive grids' peak, the device's LSA ladder peak).
+// This is BOTH the pool allocated in AllGatherGetDevCommRequirements AND the ceiling
+// that allGatherCtas() clamps any launched grid to, so the "grid <= pool" invariant
+// lives in one place.
+GIN_SDMA_AG_HD inline int allGatherPoolCtas(int deviceCtaCount, int ladderPeak = 0) {
+  int pool = allGatherMaxCtas();
+  if (ladderPeak > pool) pool = ladderPeak;
+  return (deviceCtaCount > pool) ? deviceCtaCount : pool;
 }
 
 // Launched grid CTA count. With no env pin, the size-adaptive ladder (kAllGatherCtasLsa
@@ -199,6 +200,53 @@ inline const ArchLsaCtaLadder* archLsaCtaLadder(const char* gcnArchName,
   return nullptr;
 }
 
+// LSA-tier CTAs for a chunk: the ladder's step, or kAllGatherCtasLsa without a ladder.
+inline int archLsaCtas(const ArchLsaCtaLadder* ladder, size_t chunkBytes_) {
+  if (!ladder) return kAllGatherCtasLsa;
+  return lsaCtasFromLadder(chunkBytes_, ladder->steps, ladder->nSteps, ladder->above);
+}
+
+// Largest grid a ladder launches, or 0 without a ladder.
+inline int lsaCtaLadderPeak(const ArchLsaCtaLadder* ladder) {
+  if (!ladder) return 0;
+  int peak = ladder->above;
+  for (size_t i = 0; i < ladder->nSteps; i++) {
+    if (ladder->steps[i].ctas > peak) peak = ladder->steps[i].ctas;
+  }
+  return peak;
+}
+
+// AllGather -D 3 LSA<->SDMA crossover in bytes per rank, per architecture.
+// Architectures not in the table use kAllGatherSdmaThresholdDefault. On 8x MI355X
+// (gfx950), the LSA tier with the ladder below beats the SDMA tier up to 16 MiB per
+// rank and matches it at 32 MiB.
+static constexpr ArchSdmaThreshold kAllGatherSdmaThresholdByArch[] = {
+  {"gfx950", 16u << 20},
+};
+
+inline size_t allGatherArchSdmaThreshold(const char* gcnArchName) {
+  return archSdmaThreshold(gcnArchName, kAllGatherSdmaThresholdByArch,
+                           sizeof(kAllGatherSdmaThresholdByArch) / sizeof(kAllGatherSdmaThresholdByArch[0]),
+                           kAllGatherSdmaThresholdDefault);
+}
+
+// AllGather -D 3 LSA-tier CTA ladders. Larger chunks need more CTAs to fill the
+// links, small ones are bound by the per-CTA LSA barrier. Measured per rank on
+// 8x MI355X (gfx950): 16 up to 32 KiB, 32 up to 256 KiB, 48 above.
+static constexpr LsaCtaStep kAllGatherLsaCtasGfx950[] = {
+  {32u << 10, 16},
+  {256u << 10, 32},
+};
+static constexpr ArchLsaCtaLadder kAllGatherLsaCtasByArch[] = {
+  {"gfx950", kAllGatherLsaCtasGfx950, sizeof(kAllGatherLsaCtasGfx950) / sizeof(kAllGatherLsaCtasGfx950[0]), 48},
+};
+
+// The AllGather ladder for an architecture, or nullptr when it has none.
+inline const ArchLsaCtaLadder* allGatherLsaCtaLadder(const char* gcnArchName) {
+  return archLsaCtaLadder(gcnArchName, kAllGatherLsaCtasByArch,
+                          sizeof(kAllGatherLsaCtasByArch) / sizeof(kAllGatherLsaCtasByArch[0]));
+}
+
 // Gather -D 3 LSA<->SDMA crossover in bytes per rank, per architecture.
 // Architectures not in the table use kGatherSdmaThresholdDefault.
 static constexpr size_t kGatherSdmaThresholdDefault = 1u << 20;
@@ -247,8 +295,7 @@ inline const ArchLsaCtaLadder* gatherLsaCtaLadder(const char* gcnArchName) {
 // Gather LSA-tier CTAs for a chunk: the ladder's step, or the AllGather grid
 // without a ladder.
 inline int gatherLsaCtas(const ArchLsaCtaLadder* ladder, size_t chunkBytes_) {
-  if (!ladder) return kAllGatherCtasLsa;
-  return lsaCtasFromLadder(chunkBytes_, ladder->steps, ladder->nSteps, ladder->above);
+  return archLsaCtas(ladder, chunkBytes_);
 }
 
 // Element offset of rank r's contribution within EVERY peer's AllGather recv

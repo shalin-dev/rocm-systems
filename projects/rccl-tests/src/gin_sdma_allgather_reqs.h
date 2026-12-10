@@ -13,6 +13,34 @@
 #include "common.h"
 #include "gin_sdma_allgather_policy.h"
 
+#if defined(ENABLE_DEVICE_API)
+// gcnArchName of the current device, read once per process; nullptr if unavailable.
+static inline const char* ginSdmaGcnArchName() {
+  static char name[256] = "";
+  static const bool ok = [] {
+    int dev = 0;
+    hipDeviceProp_t prop;
+    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+    snprintf(name, sizeof(name), "%s", prop.gcnArchName);
+    return true;
+  }();
+  return ok ? name : nullptr;
+}
+
+// Largest LSA-tier grid the AllGather or Gather ladder launches on this device, 0 without one.
+static inline int ginSdmaLsaLadderPeak() {
+  static const int peak = [] {
+    const char* arch = ginSdmaGcnArchName();
+    const int ag = gin_sdma_allgather::lsaCtaLadderPeak(gin_sdma_allgather::allGatherLsaCtaLadder(arch));
+    const int g = gin_sdma_allgather::lsaCtaLadderPeak(gin_sdma_allgather::gatherLsaCtaLadder(arch));
+    return ag > g ? ag : g;
+  }();
+  return peak;
+}
+#else
+static inline int ginSdmaLsaLadderPeak() { return 0; }
+#endif
+
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2,29,0)
 static inline testResult_t ginSdmaAllGatherDevCommRequirements(int deviceImpl, ncclDevCommRequirements* reqs,
                                                                ncclComm_t comm, const char* kernelName) {
@@ -41,7 +69,7 @@ static inline testResult_t ginSdmaAllGatherDevCommRequirements(int deviceImpl, n
       // Cover both the -V/deviceCtaCount launch and the size-adaptive CTA count the
       // kernels self-select (allGatherCtas, clamped to allGatherPoolCtas()).
       {
-        const int poolCtas = gin_sdma_allgather::allGatherPoolCtas(deviceCtaCount);
+        const int poolCtas = gin_sdma_allgather::allGatherPoolCtas(deviceCtaCount, ginSdmaLsaLadderPeak());
         reqs->barrierCount = poolCtas;
         reqs->lsaBarrierCount = poolCtas;
         reqs->ginSignalCount = poolCtas;
@@ -65,7 +93,7 @@ static inline bool ginSdmaAllGatherDevCommRequirements(int deviceImpl, ncclDevCo
   switch(deviceImpl) {
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2,28,7)
     case 3: {
-      const int poolCtas = gin_sdma_allgather::allGatherPoolCtas(deviceCtaCount);
+      const int poolCtas = gin_sdma_allgather::allGatherPoolCtas(deviceCtaCount, ginSdmaLsaLadderPeak());
       reqs->barrierCount = poolCtas;
       reqs->lsaBarrierCount = poolCtas;
       reqs->ginSignalCount = poolCtas;
@@ -85,19 +113,6 @@ static inline bool ginSdmaAllGatherDevCommRequirements(int deviceImpl, ncclDevCo
 //   kCtasEnv, kCtasAlias (nullptr for none): the grid pin;
 //   kSdmaCtas, lsaCtas(chunkBytes): the size-adaptive grid of each tier.
 // Env values are read once per process.
-
-// gcnArchName of the current device, read once per process; nullptr if unavailable.
-static inline const char* ginSdmaGcnArchName() {
-  static char name[256] = "";
-  static const bool ok = [] {
-    int dev = 0;
-    hipDeviceProp_t prop;
-    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-    snprintf(name, sizeof(name), "%s", prop.gcnArchName);
-    return true;
-  }();
-  return ok ? name : nullptr;
-}
 
 template <typename Coll>
 static inline size_t ginSdmaResolveSdmaThreshold() {
@@ -124,7 +139,7 @@ static inline size_t ginSdmaResolveCtasEnv() {
 template <typename Coll>
 static inline int ginSdmaResolveLaunchCtas(size_t chunkBytes, size_t sdmaThreshold) {
   return gin_sdma_allgather::allGatherCtas(chunkBytes, sdmaThreshold, ginSdmaResolveCtasEnv<Coll>(),
-                                           gin_sdma_allgather::allGatherPoolCtas(deviceCtaCount),
+                                           gin_sdma_allgather::allGatherPoolCtas(deviceCtaCount, ginSdmaLsaLadderPeak()),
                                            Coll::kSdmaCtas, Coll::lsaCtas(chunkBytes));
 }
 

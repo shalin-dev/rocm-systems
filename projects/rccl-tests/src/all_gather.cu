@@ -86,11 +86,17 @@ bool AllGatherGetDevCommRequirements(int deviceImpl, ncclDevCommRequirements* re
 struct AllGatherSdmaColl {
   static constexpr const char* kThresholdEnv = gin_sdma_allgather::kAllGatherSdmaThresholdEnv;
   static constexpr size_t kDefaultThreshold = gin_sdma_allgather::kAllGatherSdmaThresholdDefault;
-  static size_t hostThresholdDefault() { return kDefaultThreshold; }
+  static size_t hostThresholdDefault() {
+    return gin_sdma_allgather::allGatherArchSdmaThreshold(ginSdmaGcnArchName());
+  }
   static constexpr const char* kCtasEnv = gin_sdma_allgather::kAllGatherCtasEnv;
   static constexpr const char* kCtasAlias = gin_sdma_allgather::kAllGatherCtasEnvAlias;
   static constexpr int kSdmaCtas = gin_sdma_allgather::kAllGatherCtasSdma;
-  static int lsaCtas(size_t) { return gin_sdma_allgather::kAllGatherCtasLsa; }
+  static int lsaCtas(size_t chunkBytes) {
+    static const gin_sdma_allgather::ArchLsaCtaLadder* ladder =
+        gin_sdma_allgather::allGatherLsaCtaLadder(ginSdmaGcnArchName());
+    return gin_sdma_allgather::archLsaCtas(ladder, chunkBytes);
+  }
 };
 
 static inline size_t AllGatherResolveSdmaThreshold() {
@@ -213,8 +219,8 @@ testResult_t AllGatherRunColl(void* sendbuff, size_t sendoffset, void* recvbuff,
 #if defined(ENABLE_DEVICE_API) && NCCL_VERSION_CODE >= NCCL_VERSION(2,28,7)
       case 3: {
         // Size-adaptive CTA count (decoupled from -V), keyed off the same LSA<->SDMA
-        // tier predicate the kernel evaluates: ~16 CTAs for the direct-store LSA
-        // tier, few (4) for the GIN-put/SDMA tier where only nRanks threads issue
+        // tier predicate the kernel evaluates: the architecture's ladder (16 CTAs without
+        // one) for the direct-store LSA tier, few (4) for the GIN-put/SDMA tier where only nRanks threads issue
         // the puts and extra CTAs are pure barrier overhead. NCCL_GIN_ANVIL_SDMA_ALLGATHER_CTAS
         // pins a fixed count (diagnostic).
         const size_t agSdmaThreshold = AllGatherResolveSdmaThreshold();
