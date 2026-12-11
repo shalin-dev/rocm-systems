@@ -126,7 +126,7 @@ __device__ void GatherLsaDirect(ncclWindow_t sendwin, size_t sendoffset, ncclWin
 //   chunkBytes <= sdmaThreshold: direct LSA store into root (all CTAs).
 //   chunkBytes >  sdmaThreshold: one GIN put to root from the thread the AllGather
 //     peer stripe assigns to root. Only CTA (root % gridDim.x) on root waits, for
-//     one signal per put; the exit barrier keeps back-to-back launches safe.
+//     one signal per put; the entry barrier keeps back-to-back launches safe.
 __device__ void ginGatherBody(ncclWindow_t sendwin, size_t sendoffset, ncclWindow_t recvwin, size_t recvoffset, size_t chunkBytes, int root, size_t sdmaThreshold, const struct ncclDevComm& devComm) {
   if (gin_sdma_allgather::chunkUsesLsaTier(chunkBytes, sdmaThreshold)) {
     ncclTeam lsa = ncclTeamLsa(devComm);
@@ -160,15 +160,15 @@ __device__ void ginGatherBody(ncclWindow_t sendwin, size_t sendoffset, ncclWindo
         sendwin, sendoffset,
         chunkBytes, TEST_GIN_WEAK_SIGNAL_INC(signalIndex));
   }
-  __syncthreads();
 
+  // No exit barrier: waitSignal completes the inbound chunks (each SignalInc lands
+  // after its put's data) and flush completes this rank's outbound put. Both open
+  // with a CTA sync, so every thread has submitted its put before either runs.
   if (isRoot && blockIdx.x == (root % peerStride)) {
     gin.waitSignal(ncclCoopCta(), signalIndex,
                    signalValue + gin_sdma_allgather::gatherRootExpectedSignals(devComm.nRanks, rootInPlace));
   }
   gin.flush(ncclCoopCta());
-
-  bar.sync(ncclCoopCta(), cuda::memory_order_release, ncclGinFenceLevel::Relaxed);
 }
 
 __global__ void GinHybridGatherKernel(ncclWindow_t sendwin, size_t sendoffset, ncclWindow_t recvwin, size_t recvoffset, size_t chunkBytes, int root, size_t sdmaThreshold, struct ncclDevComm devComm) {
